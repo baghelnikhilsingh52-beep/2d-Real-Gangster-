@@ -1,0 +1,6 @@
+{
+  "name": "Real World Gangster",
+  "description": "Mobile-first 3D open-world Indian life simulator featuring an explorable city, drivable vehicles, dynamic weather, jobs, real estate, smartphone apps, and character customization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: #120d0a;
+    color: #fff6ea;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+}
+
+.font-display {
+  font-family: 'Chakra Petch', system-ui, sans-serif;
+}
+
+.hud-num {
+  font-variant-numeric: tabular-nums;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 2px rgba(18, 12, 8, 0.85);
+}
+
+.hud-panel {
+  background: rgba(24, 17, 13, 0.88);
+  border: 1px solid rgba(236, 176, 86, 0.38);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+}
+
+.hud-btn {
+  background: rgba(28, 20, 15, 0.9);
+  border: 1px solid rgba(236, 176, 86, 0.45);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.38);
+  transition: transform 110ms ease, background-color 110ms ease, border-color 110ms ease;
+}
+
+.hud-btn:active {
+  transform: scale(0.94);
+  background: rgba(217, 119, 6, 0.35);
+}

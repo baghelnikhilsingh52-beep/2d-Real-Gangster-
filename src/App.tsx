@@ -6,16 +6,22 @@ import {
   ActiveMissionState,
   CharacterAppearance,
   CompanionState,
+  CompletedMissionRecord,
+  DestructionStats,
+  DynamicWorldState,
   GalleryPhoto,
   GameScreenState,
   GraphicsQuality,
   HudSnapshot,
   NpcPersonality,
+  OrgMemberRole,
   PedestrianDensity,
   PersistentSaveData,
   PlayableVehicleType,
   SavedOutfit,
   SmartphoneAppId,
+  SpaceLocationId,
+  WeaponId,
   WeatherType,
 } from './game/types';
 import {
@@ -24,26 +30,41 @@ import {
   INITIAL_COMPANIONS,
   JOB_CATALOG,
   LANDMARKS,
+  MEDICAL_CATALOG,
   MISSION_CATALOG,
   OUTFIT_CATALOG,
   PROPERTY_CATALOG,
+  SPACECRAFT_PRICE,
+  SPACEPORT_POS,
   VEHICLE_CATALOG,
+  WEAPON_CATALOG,
 } from './game/worldData';
 import {
+  applyArmorAndDamage,
   applyBankTransaction,
+  computeBailCost,
+  computeElectionOutcome,
   computeJobReward,
+  computeTerritoryTribute,
   deserializeSaveData,
   formatClock,
   getRelationshipTier,
   SAVE_STORAGE_KEY,
   serializeSaveData,
+  stepHealthRegeneration,
 } from './game/worldLogic';
+import { stepDynamicWorldHour } from './game/worldSim';
 import { soundEngine } from './game/audio';
 import { TitleScreen } from './components/TitleScreen';
 import { GameHUD } from './components/GameHUD';
 import { SmartphoneModal } from './components/SmartphoneModal';
 import { DialogueModal } from './components/DialogueModal';
 import { OutcomeModal, PauseModal } from './components/PauseAndOutcomeModal';
+import { WeaponWheelModal } from './components/WeaponWheelModal';
+import { NarmadaStatsModal } from './components/NarmadaStatsModal';
+import { FullMapModal } from './components/FullMapModal';
+import { SpaceNavModal } from './components/SpaceNavModal';
+import { MissionHubModal } from './components/MissionHubModal';
 
 const DEFAULT_HUD: HudSnapshot = {
   playerX: 0,
@@ -77,6 +98,50 @@ const DEFAULT_HUD: HudSnapshot = {
   blips: [],
   activePedCount: 22,
   sunkVehicleId: null,
+  equippedWeapon: 'pistol',
+  ammoInClip: 12,
+  reserveAmmo: 48,
+  isReloading: false,
+  isBlocking: false,
+  isDodging: false,
+  damageFlash: 0,
+  narmadaCountdown: 0,
+  blackoutActive: false,
+  buildingsCollapsed: 0,
+  vehiclesWrecked: 0,
+  cityDamagePercent: 0,
+  stamina: 100,
+  impairmentTimer: 0,
+  lastFallHeight: 0,
+  comboStep: 0,
+  insideBuildingName: null,
+  insideBuildingType: null,
+  currentFloor: 1,
+  onRooftop: false,
+  nearElevator: false,
+  nearInteriorDoor: false,
+  spacePhase: 'grounded',
+  spaceLocation: 'earth_spaceport',
+  spaceFuel: 100,
+  spaceEnergy: 100,
+  spaceAltitudeKm: 0,
+  nearSpacecraft: false,
+  inRestrictedZone: false,
+  activeChunks: 9,
+  ambulanceActive: false,
+  isClimbing: false,
+  terrainSlopeDeg: 0,
+  oceanRegionId: 'mainland',
+  oceanRegionName: 'Indrapur Mainland State',
+  currentIslandName: null,
+  nearPortId: null,
+  nearPortName: null,
+  waveHeight: 0,
+  canEnterShipInterior: false,
+  activeIslandCount: 0,
+  season: 'summer',
+  cityDevIndex: 42,
+  citizenMood: 'Optimistic',
 };
 
 const PERSONALITY_CHAT_LINES: Record<NpcPersonality, string[]> = {
@@ -155,6 +220,13 @@ export default function App() {
 
   const [phoneOpen, setPhoneOpen] = useState(false);
   const [phoneApp, setPhoneApp] = useState<SmartphoneAppId>('home');
+  const [fullMapOpen, setFullMapOpen] = useState(false);
+  const [spaceNavOpen, setSpaceNavOpen] = useState(false);
+  const [missionHubOpen, setMissionHubOpen] = useState(false);
+  const [weaponWheelOpen, setWeaponWheelOpen] = useState(false);
+  const [narmadaStatsModal, setNarmadaStatsModal] = useState<DestructionStats | null>(null);
+  const lastHitTimeRef = useRef<number>(0);
+  const lastSimHourRef = useRef<number>(Math.floor(saveData.hour));
   const [muted, setMuted] = useState(false);
   const [musicState, setMusicState] = useState(() => soundEngine.getMusicState());
   const [photos, setPhotos] = useState<GalleryPhoto[]>([]);
@@ -171,9 +243,12 @@ export default function App() {
   companionsRef.current = companions;
 
   const [outcomeSnapshot, setOutcomeSnapshot] = useState<{
+    kind: 'arrest' | 'knockout';
     title: string;
     subtitle: string;
     finePaid: number;
+    bailCost: number;
+    politicalDiscountApplied: boolean;
     cashRemaining: number;
     completedJobs: number;
   } | null>(null);
@@ -250,6 +325,21 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [screenState, activeMission?.missionId, activeMission?.timeRemainingSec !== null, showToast]);
 
+  // Passive out-of-combat health regeneration (1s cadence)
+  useEffect(() => {
+    if (screenState !== 'playing') return;
+    const id = window.setInterval(() => {
+      const cur = saveDataRef.current;
+      if (cur.health >= 100 || cur.health <= 0) return;
+      const outOfCombatSec = (performance.now() - lastHitTimeRef.current) / 1000;
+      const nextHp = stepHealthRegeneration(cur.health, outOfCombatSec, cur.protectionLevel, 1.0);
+      if (nextHp !== cur.health) {
+        setSaveData((prev) => ({ ...prev, health: nextHp }));
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [screenState]);
+
   // Mount Three.js GameEngine ONCE in isolated ref container
   useEffect(() => {
     const mount = mountRef.current;
@@ -306,6 +396,10 @@ export default function App() {
             showToast('Indrapur Airport: Board the Garuda Helicopter, Private Plane, or Airliner on the tarmac!');
           } else if (lm.type === 'port') {
             showToast('Narmada Cargo Port: Heavy trucks and container cranes line the harbor.');
+          } else if (lm.type === 'government') {
+            setPhoneOpen(true);
+            setPhoneApp('politics');
+            showToast('Indrapur Vidhan Bhavan: City Hall & Politics Desk opened.');
           } else {
             showToast(`${lm.name} (${lm.district}) — Exploring Indrapur.`);
           }
@@ -322,6 +416,40 @@ export default function App() {
             setPhoneOpen(true);
             setPhoneApp('properties');
           }
+        },
+        onBuildingEnter: (_buildingId, buildingName) => {
+          showToast(`Entered ${buildingName} — Use stairs or elevator for 1F / 2F / Rooftop!`);
+        },
+        onSpaceMissionComplete: (missionId, reward, title) => {
+          const cur = saveDataRef.current;
+          if (cur.completedSpaceMissions.includes(missionId)) return;
+          const timeStr = `Day ${cur.day} · ${formatClock(cur.hour)}`;
+          persistProgress(
+            {
+              cash: cur.cash + reward,
+              completedSpaceMissions: [...cur.completedSpaceMissions, missionId],
+              transactions: [
+                {
+                  id: `tx_space_${Date.now()}`,
+                  label: `ISRA Mission: ${title}`,
+                  amount: reward,
+                  type: 'credit',
+                  timeStr,
+                },
+                ...cur.transactions.slice(0, 19),
+              ],
+            },
+            true
+          );
+          soundEngine.playSfx('cash', 1.1);
+          pushSms('ISRA Mission Control', `Space Mission "${title}" complete! Wired ₹${reward.toLocaleString('en-IN')}.`);
+          showToast(`ISRA Space Mission Complete! +₹${reward.toLocaleString('en-IN')}`);
+        },
+        onSpacecraftPrompt: () => {
+          setPhoneOpen(false);
+          setFullMapOpen(false);
+          setWeaponWheelOpen(false);
+          setSpaceNavOpen(true);
         },
         onOpenDialogue: (dialogue) => {
           // Sync affinity/relationship from React companion list if companion
@@ -410,28 +538,117 @@ export default function App() {
             engineRef.current?.setActiveMission(null);
             engineRef.current?.clearWantedLevel();
             const timeStr = `Day ${saveDataRef.current.day} · ${formatClock(saveDataRef.current.hour)}`;
-            persistProgress(
-              {
-                cash: saveDataRef.current.cash + totalPay,
-                completedMissions: saveDataRef.current.completedMissions + 1,
-                transactions: [
+
+            const curSave = saveDataRef.current;
+            const nextCompletedIds = curSave.completedMissionIds.includes(def.id)
+              ? curSave.completedMissionIds
+              : [...curSave.completedMissionIds, def.id];
+            const historyEntry: CompletedMissionRecord = {
+              missionId: def.id,
+              title: def.title,
+              category: def.category || 'main_story',
+              reward: totalPay,
+              completedDay: curSave.day,
+              completedTimeStr: formatClock(curSave.hour),
+            };
+
+            const nextPolitics = {
+              ...curSave.politics,
+              publicReputation: Math.min(
+                100,
+                curSave.politics.publicReputation + (def.reputationReward || 3)
+              ),
+            };
+
+            const patch: Partial<PersistentSaveData> = {
+              cash: curSave.cash + totalPay,
+              completedMissions: Math.max(curSave.completedMissions + 1, nextCompletedIds.length),
+              completedMissionIds: nextCompletedIds,
+              missionHistory: [historyEntry, ...curSave.missionHistory.slice(0, 199)],
+              politics: nextPolitics,
+              transactions: [
+                {
+                  id: `tx_miss_${Date.now()}`,
+                  label: `Mission: ${current.title}`,
+                  amount: totalPay,
+                  type: 'credit',
+                  timeStr,
+                },
+                ...curSave.transactions.slice(0, 19),
+              ],
+            };
+
+            if (def.category === 'social_development') {
+              patch.worldSim = {
+                ...curSave.worldSim,
+                cityDevelopmentIndex: Math.min(100, curSave.worldSim.cityDevelopmentIndex + 3),
+              };
+            }
+
+            if (def.unlocksNarmada) {
+              patch.narmadaUnlocked = true;
+              if (!curSave.weapons.some((w) => w.id === 'narmada_bomb')) {
+                patch.weapons = [
+                  ...curSave.weapons,
+                  { id: 'narmada_bomb', ammoInClip: 1, reserveAmmo: 1, upgradeLevel: 1 },
+                ];
+              }
+              showToast('Fictional NARMADA BOMB Superweapon unlocked in Weapon Wheel [Q]!');
+            }
+            if (def.rebuildsCity) {
+              engineRef.current?.rebuildAllDestroyedStructures();
+              patch.destruction = {
+                ...curSave.destruction,
+                buildingsCollapsed: 0,
+                vehiclesWrecked: 0,
+                cityDamagePercent: 0,
+                needsRebuild: false,
+                activeBlackoutSec: 0,
+              };
+              patch.politics = {
+                ...nextPolitics,
+                publicReputation: Math.min(100, nextPolitics.publicReputation + 15),
+                politicalInfluence: Math.min(100, nextPolitics.politicalInfluence + 14),
+              };
+            }
+            if (def.targetDistrictId) {
+              patch.territories = curSave.territories.map((t) =>
+                t.id === def.targetDistrictId ? { ...t, owner: 'player', influence: 80 } : t
+              );
+            }
+            if (def.kind === 'political_mission' || def.category === 'politics_elections') {
+              patch.politics = {
+                ...(patch.politics || nextPolitics),
+                publicReputation: Math.min(100, (patch.politics || nextPolitics).publicReputation + 8),
+                politicalInfluence: Math.min(100, (patch.politics || nextPolitics).politicalInfluence + 12),
+              };
+            }
+            if (def.kind === 'partner_recruitment') {
+              const targetId = def.companionId || 'comp_meera';
+              const comp = INITIAL_COMPANIONS.find((c) => c.id === targetId);
+              if (comp && !curSave.orgMembers.some((m) => m.id === comp.id)) {
+                patch.orgMembers = [
+                  ...curSave.orgMembers,
                   {
-                    id: `tx_miss_${Date.now()}`,
-                    label: `Mission: ${current.title}`,
-                    amount: totalPay,
-                    type: 'credit',
-                    timeStr,
+                    id: comp.id,
+                    name: comp.name,
+                    role: 'Scout',
+                    loyalty: 82,
+                    onMission: false,
+                    assignedDistrictId: 'terr_rajwada',
                   },
-                  ...saveDataRef.current.transactions.slice(0, 19),
-                ],
-              },
-              true
-            );
+                ];
+              }
+            }
+
+            persistProgress(patch, true);
             pushSms(
               def.giver,
               `Mission "${def.title}" complete! Transferred ₹${totalPay.toLocaleString('en-IN')}${bonus > 0 ? ' (includes ₹400 friend bonus)' : ''}.`
             );
-            showToast(`Mission Complete! +₹${totalPay.toLocaleString('en-IN')}`);
+            if (!def.unlocksNarmada) {
+              showToast(`Mission Complete (${nextCompletedIds.length}/200)! +₹${totalPay.toLocaleString('en-IN')}`);
+            }
           }
         },
         onMissionFailed: (reason) => {
@@ -439,33 +656,154 @@ export default function App() {
           engineRef.current?.setActiveMission(null);
           showToast(`Mission Failed: ${reason}`);
         },
-        onArrested: (fine) => {
-          const paid = Math.min(fine, saveDataRef.current.cash);
-          const remaining = saveDataRef.current.cash - paid;
+        onArrested: (_fine, stars) => {
+          const cur = saveDataRef.current;
+          const bailCost = computeBailCost(
+            stars,
+            cur.politics.playerIsMayor,
+            cur.politics.policeCommissionerOpinion
+          );
+          const discountApplied =
+            cur.politics.playerIsMayor || cur.politics.policeCommissionerOpinion >= 70;
           if (activeMissionRef.current) {
             setActiveMission(null);
             engineRef.current?.setActiveMission(null);
           }
-          persistProgress({ cash: remaining }, true);
           setOutcomeSnapshot({
-            title: 'Kotwali Detained',
-            subtitle: 'Traffic patrol escorted you to Kotwali Police Thana. Fine settled non-violently.',
-            finePaid: paid,
-            cashRemaining: remaining,
-            completedJobs: saveDataRef.current.completedJobs,
+            kind: 'arrest',
+            title: `Kotwali Detained (${stars}★)`,
+            subtitle:
+              'Kotwali Police escorted you to Indrapur Central Thana. Post bail immediately or serve time.',
+            finePaid: bailCost,
+            bailCost,
+            politicalDiscountApplied: discountApplied,
+            cashRemaining: cur.cash,
+            completedJobs: cur.completedJobs,
           });
           setPhoneOpen(false);
+          setWeaponWheelOpen(false);
           setActiveDialogue(null);
           setScreenState('gameover');
         },
+        onPlayerDamaged: (incomingDmg, source, isBlocking, isDodging) => {
+          const cur = saveDataRef.current;
+          const res = applyArmorAndDamage(
+            cur.health,
+            cur.armor,
+            cur.helmetDurability,
+            incomingDmg,
+            isBlocking,
+            isDodging,
+            cur.protectionLevel
+          );
+          if (res.evaded) {
+            showToast(`Dodged ${source}!`);
+            return;
+          }
+          lastHitTimeRef.current = performance.now();
+          engineRef.current?.triggerDamageFlash(Math.min(1, 0.35 + res.healthLost / 30));
+          engineRef.current?.syncPlayerProtection(res.armor, res.helmetDurability);
+
+          if (res.knockedOut) {
+            const fee = Math.min(250, cur.cash);
+            const remaining = cur.cash - fee;
+            engineRef.current?.clearWantedLevel();
+            engineRef.current?.teleportPlayer(-44, 58);
+            persistProgress(
+              {
+                cash: remaining,
+                health: 100,
+                armor: res.armor,
+                helmetDurability: res.helmetDurability,
+                energy: 100,
+              },
+              true
+            );
+            setOutcomeSnapshot({
+              kind: 'knockout',
+              title: 'Civil Hospital Recovery',
+              subtitle: `Knocked out by ${source}. Indrapur Civil Hospital restored you to full health.`,
+              finePaid: fee,
+              bailCost: fee,
+              politicalDiscountApplied: false,
+              cashRemaining: remaining,
+              completedJobs: cur.completedJobs,
+            });
+            setPhoneOpen(false);
+            setWeaponWheelOpen(false);
+            setActiveDialogue(null);
+            setScreenState('gameover');
+            return;
+          }
+
+          setSaveData((prev) => ({
+            ...prev,
+            health: res.health,
+            armor: res.armor,
+            helmetDurability: res.helmetDurability,
+          }));
+        },
+        onWeaponAmmoChanged: (weaponId, ammoInClip, reserveAmmo) => {
+          setSaveData((prev) => ({
+            ...prev,
+            weapons: prev.weapons.map((w) =>
+              w.id === weaponId ? { ...w, ammoInClip, reserveAmmo } : w
+            ),
+          }));
+        },
+        onDestructionUpdate: (stats) => {
+          setSaveData((prev) => ({ ...prev, destruction: stats }));
+        },
+        onNarmadaDetonated: (stats) => {
+          persistProgress({ destruction: stats }, true);
+          setNarmadaStatsModal(stats);
+        },
+        onEnemyDefeated: (rewardCash, label) => {
+          persistProgress({ cash: saveDataRef.current.cash + rewardCash }, true);
+          soundEngine.playSfx('cash');
+          showToast(`Defeated ${label}! +₹${rewardCash}`);
+        },
         onClockAdvance: (hour, day) => {
-          saveDataRef.current = { ...saveDataRef.current, hour, day };
+          const cur = saveDataRef.current;
+          saveDataRef.current = { ...cur, hour, day };
+          const intHour = Math.floor(hour);
+          if (intHour !== lastSimHourRef.current) {
+            lastSimHourRef.current = intHour;
+            const simStep = stepDynamicWorldHour(cur.worldSim, cur.politics, day);
+            const nextBank = cur.bankBalance + simStep.hourlyBusinessNet;
+            const nextSave: PersistentSaveData = {
+              ...cur,
+              hour,
+              day,
+              bankBalance: nextBank,
+              worldSim: simStep.nextWorld,
+            };
+            saveDataRef.current = nextSave;
+            setSaveData(nextSave);
+            engineRef.current?.syncDynamicWorldVisuals(simStep.nextWorld, cur.politics.festivalActive);
+            if (simStep.completedProjectName) {
+              showToast(`3D Landmark Completed: ${simStep.completedProjectName}!`);
+            }
+          }
         },
       }
     );
 
     engineRef.current = engine;
     engine.syncOwnedFurniture(init.ownedFurniture);
+    engine.syncPlayerProtection(init.armor, init.helmetDurability);
+    engine.setSpacecraftUnlocked(init.spacecraftUnlocked);
+    engine.setCompletedSpaceMissions(init.completedSpaceMissions);
+    engine.syncDynamicWorldVisuals(init.worldSim, init.politics.festivalActive);
+    const startWeap =
+      init.weapons.find((w) => w.id === init.equippedWeapon) ||
+      init.weapons[0] || { id: 'fists' as WeaponId, ammoInClip: 0, reserveAmmo: 0, upgradeLevel: 1 };
+    engine.syncEquippedWeapon(
+      startWeap.id,
+      startWeap.ammoInClip,
+      startWeap.reserveAmmo,
+      startWeap.upgradeLevel
+    );
     if (screenStateRef.current === 'playing') {
       engine.setScreenState('playing');
     }
@@ -475,6 +813,11 @@ export default function App() {
       engineRef.current = null;
     };
   }, [persistProgress, pushSms, showToast]);
+
+  // Keep 3D construction sites, seasons, and citizen mood visuals synced to engine
+  useEffect(() => {
+    engineRef.current?.syncDynamicWorldVisuals(saveData.worldSim, saveData.politics.festivalActive);
+  }, [saveData.worldSim, saveData.politics.festivalActive]);
 
   // Global keyboard shortcuts (Title Enter/Space, Pause Esc/P, Phone Tab, Mute M)
   useEffect(() => {
@@ -490,8 +833,28 @@ export default function App() {
       }
 
       if (e.code === 'Escape' || e.code === 'KeyP') {
+        if (narmadaStatsModal) {
+          setNarmadaStatsModal(null);
+          return;
+        }
+        if (weaponWheelOpen) {
+          setWeaponWheelOpen(false);
+          return;
+        }
         if (activeDialogue) {
           setActiveDialogue(null);
+          return;
+        }
+        if (missionHubOpen) {
+          setMissionHubOpen(false);
+          return;
+        }
+        if (spaceNavOpen) {
+          setSpaceNavOpen(false);
+          return;
+        }
+        if (fullMapOpen) {
+          setFullMapOpen(false);
           return;
         }
         if (phoneOpen) {
@@ -506,9 +869,38 @@ export default function App() {
         return;
       }
 
+      if (e.code === 'KeyJ' && screenStateRef.current === 'playing') {
+        e.preventDefault();
+        setActiveDialogue(null);
+        setWeaponWheelOpen(false);
+        setFullMapOpen(false);
+        setSpaceNavOpen(false);
+        setPhoneOpen(false);
+        setMissionHubOpen((o) => !o);
+        return;
+      }
+
+      if (
+        e.code === 'KeyQ' &&
+        screenStateRef.current === 'playing' &&
+        !phoneOpen &&
+        !activeDialogue &&
+        !fullMapOpen &&
+        !spaceNavOpen &&
+        !missionHubOpen
+      ) {
+        e.preventDefault();
+        setWeaponWheelOpen((o) => !o);
+        return;
+      }
+
       if (e.code === 'Tab' && screenStateRef.current === 'playing') {
         e.preventDefault();
         setActiveDialogue(null);
+        setWeaponWheelOpen(false);
+        setFullMapOpen(false);
+        setSpaceNavOpen(false);
+        setMissionHubOpen(false);
         setPhoneOpen((o) => !o);
         return;
       }
@@ -521,7 +913,40 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phoneOpen, activeDialogue]);
+  }, [phoneOpen, activeDialogue, weaponWheelOpen, narmadaStatsModal, fullMapOpen, spaceNavOpen, missionHubOpen]);
+
+  const handleUnlockSpacecraft = useCallback(() => {
+    const cur = saveDataRef.current;
+    if (cur.spacecraftUnlocked) {
+      showToast('Indra-V1 Orbital Shuttle is already unlocked!');
+      return;
+    }
+    if (cur.cash < SPACECRAFT_PRICE) {
+      showToast(`Need ₹${SPACECRAFT_PRICE.toLocaleString('en-IN')} to unlock Indra-V1 Orbital Shuttle.`);
+      return;
+    }
+    const timeStr = `Day ${cur.day} · ${formatClock(cur.hour)}`;
+    persistProgress(
+      {
+        cash: cur.cash - SPACECRAFT_PRICE,
+        spacecraftUnlocked: true,
+        transactions: [
+          {
+            id: `tx_shuttle_${Date.now()}`,
+            label: 'ISRA Indra-V1 Orbital Shuttle License',
+            amount: SPACECRAFT_PRICE,
+            type: 'debit',
+            timeStr,
+          },
+          ...cur.transactions.slice(0, 19),
+        ],
+      },
+      true
+    );
+    engineRef.current?.setSpacecraftUnlocked(true);
+    soundEngine.playSfx('cash', 1.2);
+    showToast('Indra-V1 Orbital Shuttle UNLOCKED! Launch anytime from Spaceport or Space Control!');
+  }, [persistProgress, showToast]);
 
   const handleStartGame = (fresh: boolean) => {
     soundEngine.unlock();
@@ -536,9 +961,26 @@ export default function App() {
       engineRef.current?.setWeather(reset.weather);
       engineRef.current?.teleportPlayer(reset.playerX, reset.playerZ);
       engineRef.current?.clearWantedLevel();
+      engineRef.current?.syncPlayerProtection(reset.armor, reset.helmetDurability);
+      engineRef.current?.setSpacecraftUnlocked(reset.spacecraftUnlocked);
+      engineRef.current?.setCompletedSpaceMissions(reset.completedSpaceMissions);
+      const resetWeap = reset.weapons.find((w) => w.id === reset.equippedWeapon) || reset.weapons[0];
+      if (resetWeap) {
+        engineRef.current?.syncEquippedWeapon(
+          resetWeap.id,
+          resetWeap.ammoInClip,
+          resetWeap.reserveAmmo,
+          resetWeap.upgradeLevel
+        );
+      }
+      engineRef.current?.rebuildAllDestroyedStructures();
+      engineRef.current?.syncDynamicWorldVisuals(reset.worldSim, reset.politics.festivalActive);
       setActiveJob(null);
       setActiveMission(null);
       setActiveDialogue(null);
+      setWeaponWheelOpen(false);
+      setMissionHubOpen(false);
+      setNarmadaStatsModal(null);
       engineRef.current?.setActiveJob(null);
       engineRef.current?.setActiveMission(null);
     }
@@ -568,17 +1010,26 @@ export default function App() {
     const first = def.checkpoints[0];
     const state: ActiveMissionState = {
       missionId: def.id,
+      category: def.category,
+      difficulty: def.difficulty,
       kind: def.kind,
       title: def.title,
+      description: def.description,
+      giver: def.giver,
       reward: def.reward,
+      reputationReward: def.reputationReward,
       checkpointIdx: 0,
       totalCheckpoints: def.checkpoints.length,
+      objectives: def.checkpoints.map((c) => c.label),
       targetX: first.x,
       targetZ: first.z,
       targetLabel: first.label,
       timeRemainingSec: def.timeLimitSec ?? null,
       requireEvadePolice: def.kind === 'escape_chase' || def.kind === 'friend_escape',
       companionBonus: Boolean(def.companionId),
+      targetDistrictId: def.targetDistrictId,
+      unlocksNarmada: def.unlocksNarmada,
+      rebuildsCity: def.rebuildsCity,
     };
 
     if (def.spawnVehicleType) {
@@ -599,12 +1050,22 @@ export default function App() {
       );
     }
     if (def.wantedStars) {
-      engineRef.current?.setWantedStars(Math.min(3, Math.max(1, def.wantedStars)) as 1 | 2 | 3);
+      engineRef.current?.setWantedStars(Math.min(6, Math.max(1, def.wantedStars)));
+    }
+    const hasCombatObjective =
+      def.kind === 'boxing_tournament' ||
+      def.kind === 'territory_takeover' ||
+      (def.category === 'police_investigation' &&
+        def.checkpoints.some((c) => c.objectiveType === 'arrest' || c.objectiveType === 'pursuit'));
+    if (hasCombatObjective) {
+      engineRef.current?.spawnMissionHostiles(first.x, first.z, 3, def.kind === 'boxing_tournament');
     }
 
     setActiveMission(state);
     engineRef.current?.setActiveMission(state);
     setPhoneOpen(false);
+    setMissionHubOpen(false);
+    setWeaponWheelOpen(false);
     soundEngine.playSfx('interact');
     showToast(`Mission Started: ${def.title}! Follow the golden GPS beacon.`);
   };
@@ -1079,6 +1540,671 @@ export default function App() {
     engineRef.current?.setMobileInput(patch);
   }, []);
 
+  // --- V3 WEAPON, MEDICAL, TERRITORY, POLITICS & ORGANIZATION HANDLERS ---
+  const handleEquipWeapon = useCallback(
+    (weaponId: WeaponId) => {
+      const owned = saveDataRef.current.weapons.find((w) => w.id === weaponId);
+      if (!owned) return;
+      persistProgress({ equippedWeapon: weaponId }, true);
+      engineRef.current?.syncEquippedWeapon(
+        owned.id,
+        owned.ammoInClip,
+        owned.reserveAmmo,
+        owned.upgradeLevel
+      );
+      const def = WEAPON_CATALOG.find((w) => w.id === weaponId);
+      soundEngine.playSfx('interact');
+      showToast(`Equipped ${def?.name || weaponId}`);
+    },
+    [persistProgress, showToast]
+  );
+
+  const handleBuyWeapon = (weaponId: WeaponId) => {
+    const def = WEAPON_CATALOG.find((w) => w.id === weaponId);
+    if (!def || def.isSuperweapon) return;
+    if (saveData.weapons.some((w) => w.id === weaponId)) {
+      handleEquipWeapon(weaponId);
+      return;
+    }
+    if (saveData.cash < def.price) {
+      showToast(`Need ₹${def.price.toLocaleString('en-IN')} cash for ${def.name}.`);
+      return;
+    }
+    const newOwned = {
+      id: def.id,
+      ammoInClip: def.clipSize,
+      reserveAmmo: def.clipSize * 3,
+      upgradeLevel: 1,
+    };
+    soundEngine.playSfx('cash');
+    persistProgress({
+      cash: saveData.cash - def.price,
+      equippedWeapon: def.id,
+      weapons: [...saveData.weapons, newOwned],
+    });
+    engineRef.current?.syncEquippedWeapon(
+      newOwned.id,
+      newOwned.ammoInClip,
+      newOwned.reserveAmmo,
+      newOwned.upgradeLevel
+    );
+    showToast(`Purchased & equipped ${def.name}!`);
+  };
+
+  const handleBuyAmmo = (weaponId: WeaponId) => {
+    const def = WEAPON_CATALOG.find((w) => w.id === weaponId);
+    const owned = saveData.weapons.find((w) => w.id === weaponId);
+    if (!def || !owned || def.ammoPrice <= 0) return;
+    if (saveData.cash < def.ammoPrice) {
+      showToast(`Need ₹${def.ammoPrice} cash for ammo.`);
+      return;
+    }
+    const addAmt = Math.max(2, def.clipSize * 2);
+    const nextReserve = owned.reserveAmmo + addAmt;
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash - def.ammoPrice,
+        weapons: saveData.weapons.map((w) =>
+          w.id === weaponId ? { ...w, reserveAmmo: nextReserve } : w
+        ),
+      },
+      true
+    );
+    if (saveData.equippedWeapon === weaponId) {
+      engineRef.current?.syncEquippedWeapon(
+        owned.id,
+        owned.ammoInClip,
+        nextReserve,
+        owned.upgradeLevel
+      );
+    }
+    showToast(`Bought +${addAmt} rounds for ${def.name}`);
+  };
+
+  const handleUpgradeWeapon = (weaponId: WeaponId) => {
+    const def = WEAPON_CATALOG.find((w) => w.id === weaponId);
+    const owned = saveData.weapons.find((w) => w.id === weaponId);
+    if (!def || !owned || owned.upgradeLevel >= 3) return;
+    const cost = Math.max(400, Math.round(def.price * 0.45 * owned.upgradeLevel));
+    if (saveData.cash < cost) {
+      showToast(`Need ₹${cost.toLocaleString('en-IN')} cash to upgrade.`);
+      return;
+    }
+    const nextLv = owned.upgradeLevel + 1;
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash - cost,
+        weapons: saveData.weapons.map((w) =>
+          w.id === weaponId ? { ...w, upgradeLevel: nextLv } : w
+        ),
+      },
+      true
+    );
+    if (saveData.equippedWeapon === weaponId) {
+      engineRef.current?.syncEquippedWeapon(owned.id, owned.ammoInClip, owned.reserveAmmo, nextLv);
+    }
+    showToast(`${def.name} upgraded to Level ${nextLv}!`);
+  };
+
+  const handleActivateNarmada = () => {
+    if (!saveData.narmadaUnlocked) {
+      showToast('Complete "Project Narmada Prototype" mission to unlock the Narmada Bomb!');
+      return;
+    }
+    setPhoneOpen(false);
+    setWeaponWheelOpen(false);
+    engineRef.current?.triggerNarmadaBomb();
+  };
+
+  const handleBuyMedicalItem = (
+    itemId: 'medkit' | 'kevlar_armor' | 'tactical_helmet' | 'stamina_tonic' | 'protection_upgrade'
+  ) => {
+    const item = MEDICAL_CATALOG.find((m) => m.id === itemId);
+    if (!item) return;
+    if (itemId === 'protection_upgrade' && saveData.protectionLevel >= 3) return;
+    if (saveData.cash < item.price) {
+      showToast(`Need ₹${item.price.toLocaleString('en-IN')} cash for ${item.name}.`);
+      return;
+    }
+    soundEngine.playSfx('cash');
+    const patch: Partial<PersistentSaveData> = { cash: saveData.cash - item.price };
+    let nextArmor = saveData.armor;
+    let nextHelmet = saveData.helmetDurability;
+
+    if (itemId === 'medkit') patch.health = 100;
+    else if (itemId === 'kevlar_armor') {
+      patch.armor = 100;
+      nextArmor = 100;
+    } else if (itemId === 'tactical_helmet') {
+      patch.helmetDurability = 100;
+      nextHelmet = 100;
+    } else if (itemId === 'stamina_tonic') patch.energy = 100;
+    else if (itemId === 'protection_upgrade') {
+      patch.protectionLevel = Math.min(3, saveData.protectionLevel + 1);
+    }
+
+    persistProgress(patch, true);
+    engineRef.current?.syncPlayerProtection(nextArmor, nextHelmet);
+    showToast(`Applied ${item.name}!`);
+  };
+
+  const handleCollectTribute = () => {
+    const amount = computeTerritoryTribute(saveData.territories, saveData.politics.taxDiscountActive);
+    if (amount <= 0) {
+      showToast('Control at least one Indrapur district to collect tribute.');
+      return;
+    }
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash + amount,
+        transactions: [
+          {
+            id: `tx_trib_${Date.now()}`,
+            label: `${saveData.organizationName} Territory Tribute`,
+            amount,
+            type: 'credit',
+            timeStr: `Day ${hud.day} · ${formatClock(hud.hour)}`,
+          },
+          ...saveData.transactions.slice(0, 19),
+        ],
+      },
+      true
+    );
+    showToast(`Collected ₹${amount.toLocaleString('en-IN')} territory tribute!`);
+  };
+
+  const handleUpgradeTerritorySecurity = (territoryId: string) => {
+    const t = saveData.territories.find((d) => d.id === territoryId);
+    if (!t || t.owner !== 'player' || t.securityLevel >= 3) return;
+    if (saveData.cash < 2000) {
+      showToast('Need ₹2,000 cash to upgrade district security.');
+      return;
+    }
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash - 2000,
+        territories: saveData.territories.map((d) =>
+          d.id === territoryId
+            ? { ...d, securityLevel: d.securityLevel + 1, influence: Math.min(100, d.influence + 10) }
+            : d
+        ),
+      },
+      true
+    );
+    showToast(`${t.name} security upgraded to Lv ${t.securityLevel + 1}!`);
+  };
+
+  const handleSetTerritoryHq = (territoryId: string) => {
+    const t = saveData.territories.find((d) => d.id === territoryId);
+    if (!t || t.owner !== 'player' || t.hasHq) return;
+    if (saveData.cash < 3500) {
+      showToast('Need ₹3,500 cash to establish a District HQ.');
+      return;
+    }
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash - 3500,
+        territories: saveData.territories.map((d) => ({ ...d, hasHq: d.id === territoryId })),
+      },
+      true
+    );
+    showToast(`Moved ${saveData.organizationName} HQ to ${t.name}!`);
+  };
+
+  const handleLaunchDistrictTakeover = (territoryId: string) => {
+    const t = saveData.territories.find((d) => d.id === territoryId);
+    if (!t) return;
+    const presetMission = MISSION_CATALOG.find((m) => m.targetDistrictId === territoryId);
+    if (presetMission) {
+      handleStartMission(presetMission.id);
+      return;
+    }
+    // Dynamic takeover mission for any of the 8 districts
+    setActiveJob(null);
+    engineRef.current?.setActiveJob(null);
+    const dynamicState: ActiveMissionState = {
+      missionId: `dyn_takeover_${t.id}`,
+      kind: 'territory_takeover',
+      title: `Takeover: ${t.name}`,
+      reward: 3200,
+      checkpointIdx: 0,
+      totalCheckpoints: 1,
+      targetX: t.centerX,
+      targetZ: t.centerZ,
+      targetLabel: `Clear ${t.rivalName} & Claim ${t.name}`,
+      timeRemainingSec: null,
+      requireEvadePolice: false,
+      companionBonus: false,
+    };
+    engineRef.current?.spawnMissionHostiles(t.centerX, t.centerZ, 3, false);
+    engineRef.current?.setWantedStars(2);
+    // Transfer district immediately once player clears checkpoint or visits district center
+    persistProgress(
+      {
+        territories: saveData.territories.map((d) =>
+          d.id === territoryId ? { ...d, owner: 'player', influence: 75 } : d
+        ),
+      },
+      true
+    );
+    setActiveMission(dynamicState);
+    engineRef.current?.setActiveMission(dynamicState);
+    setPhoneOpen(false);
+    showToast(`Takeover launched in ${t.name}! Head to the golden beacon & defeat ${t.rivalName}.`);
+  };
+
+  const handleSelectParty = (party: string) => {
+    persistProgress({ politics: { ...saveData.politics, playerParty: party } }, true);
+    showToast(`Joined ${party}!`);
+  };
+
+  const handleCreatePoliticalParty = (name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const regCost = saveData.politics.playerIsMayor ? 0 : 1500;
+    if (saveData.cash < regCost) {
+      showToast(`Need ₹${regCost.toLocaleString('en-IN')} to register a political party.`);
+      return;
+    }
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash - regCost,
+        politics: {
+          ...saveData.politics,
+          playerParty: trimmed,
+          politicalInfluence: Math.min(100, saveData.politics.politicalInfluence + 8),
+        },
+      },
+      true
+    );
+    showToast(`Founded political party "${trimmed}"! (+8% Influence)`);
+  };
+
+  const handleGivePublicSpeech = () => {
+    soundEngine.playSfx('interact');
+    const nextRep = Math.min(100, saveData.politics.publicReputation + 6);
+    const nextInf = Math.min(100, saveData.politics.politicalInfluence + 5);
+    const nextWorld: DynamicWorldState = {
+      ...saveData.worldSim,
+      speechesGiven: saveData.worldSim.speechesGiven + 1,
+    };
+    persistProgress(
+      {
+        politics: {
+          ...saveData.politics,
+          publicReputation: nextRep,
+          politicalInfluence: nextInf,
+        },
+        worldSim: nextWorld,
+      },
+      true
+    );
+    showToast(`Delivered public speech in ${hud.district}! Rep +6%, Influence +5%.`);
+  };
+
+  const handleCampaignDistrict = () => {
+    soundEngine.playSfx('interact');
+    const districtName = hud.district || 'Rajwada Chowk';
+    const isNew = !saveData.worldSim.districtsCampaigned.includes(districtName);
+    const nextCampaigned = isNew
+      ? [...saveData.worldSim.districtsCampaigned, districtName]
+      : saveData.worldSim.districtsCampaigned;
+    const nextWorld: DynamicWorldState = {
+      ...saveData.worldSim,
+      districtsCampaigned: nextCampaigned,
+    };
+    persistProgress(
+      {
+        politics: {
+          ...saveData.politics,
+          publicReputation: Math.min(100, saveData.politics.publicReputation + (isNew ? 7 : 3)),
+          politicalInfluence: Math.min(100, saveData.politics.politicalInfluence + (isNew ? 8 : 3)),
+        },
+        worldSim: nextWorld,
+      },
+      true
+    );
+    showToast(
+      isNew
+        ? `Campaigned in ${districtName}! Voters rallied (+7% Rep, +8% Inf).`
+        : `Revisited ${districtName} voters (+3% Rep & Inf).`
+    );
+  };
+
+  const handleUpdateBudget = (
+    key: keyof DynamicWorldState['budgetAllocation'],
+    delta: number
+  ) => {
+    const curVal = saveData.worldSim.budgetAllocation[key];
+    const nextVal = Math.max(5, Math.min(60, curVal + delta));
+    const nextWorld: DynamicWorldState = {
+      ...saveData.worldSim,
+      budgetAllocation: {
+        ...saveData.worldSim.budgetAllocation,
+        [key]: nextVal,
+      },
+    };
+    persistProgress({ worldSim: nextWorld }, true);
+    showToast(`Public ${key} budget set to ${nextVal}%`);
+  };
+
+  const handleFundConstruction = (projectId: string) => {
+    const proj = saveData.worldSim.constructionProjects.find((p) => p.id === projectId);
+    if (!proj || proj.status === 'completed') return;
+
+    const isBoost = proj.status === 'building';
+    const cost = isBoost ? 2500 : proj.cost;
+    const fromTreasury = Math.min(saveData.worldSim.publicBudget, cost);
+    const fromCash = cost - fromTreasury;
+    if (saveData.cash < fromCash) {
+      showToast(`Need ₹${fromCash.toLocaleString('en-IN')} cash (+ treasury) to fund ${proj.name}.`);
+      return;
+    }
+
+    const nextProgress = isBoost ? Math.min(100, proj.progress + 35) : Math.max(25, proj.progress);
+    const completedNow = nextProgress >= 100;
+    const nextProjects = saveData.worldSim.constructionProjects.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            progress: nextProgress,
+            status: (completedNow ? 'completed' : 'building') as 'planned' | 'building' | 'completed',
+          }
+        : p
+    );
+
+    const nextWorld: DynamicWorldState = {
+      ...saveData.worldSim,
+      publicBudget: saveData.worldSim.publicBudget - fromTreasury,
+      cityDevelopmentIndex: Math.min(
+        100,
+        saveData.worldSim.cityDevelopmentIndex + (completedNow ? 9 : 3)
+      ),
+      constructionProjects: nextProjects,
+    };
+
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash - fromCash,
+        politics: {
+          ...saveData.politics,
+          publicReputation: Math.min(
+            100,
+            saveData.politics.publicReputation + (completedNow ? proj.reputationBoost : 4)
+          ),
+        },
+        worldSim: nextWorld,
+      },
+      true
+    );
+    showToast(
+      completedNow
+        ? `3D Landmark Built: ${proj.name}! Visible across Indrapur.`
+        : `Construction funded for ${proj.name} (${nextProgress}%)!`
+    );
+  };
+
+  const handleBusinessEmpireAction = (
+    businessId: string,
+    action: 'buy' | 'expand' | 'hire' | 'fire'
+  ) => {
+    const biz = saveData.worldSim.businesses.find((b) => b.id === businessId);
+    if (!biz) return;
+
+    if (action === 'buy') {
+      if (biz.owned) return;
+      if (saveData.cash < biz.purchaseCost) {
+        showToast(`Need ₹${biz.purchaseCost.toLocaleString('en-IN')} cash to acquire ${biz.name}.`);
+        return;
+      }
+      soundEngine.playSfx('cash');
+      const nextWorld: DynamicWorldState = {
+        ...saveData.worldSim,
+        businesses: saveData.worldSim.businesses.map((b) =>
+          b.id === businessId ? { ...b, owned: true } : b
+        ),
+      };
+      persistProgress(
+        {
+          cash: saveData.cash - biz.purchaseCost,
+          worldSim: nextWorld,
+          transactions: [
+            {
+              id: `tx_ent_${Date.now()}`,
+              label: `Acquired ${biz.name}`,
+              amount: biz.purchaseCost,
+              type: 'debit',
+              timeStr: `Day ${hud.day} · ${formatClock(hud.hour)}`,
+            },
+            ...saveData.transactions.slice(0, 19),
+          ],
+        },
+        true
+      );
+      showToast(`Acquired ${biz.name}! Hourly profits will deposit to your bank.`);
+      return;
+    }
+
+    if (!biz.owned) return;
+
+    if (action === 'expand') {
+      if (biz.level >= 5) return;
+      const cost = Math.round(biz.purchaseCost * 0.45 * biz.level);
+      if (saveData.cash < cost) {
+        showToast(`Need ₹${cost.toLocaleString('en-IN')} cash to expand ${biz.name}.`);
+        return;
+      }
+      soundEngine.playSfx('cash');
+      const nextWorld: DynamicWorldState = {
+        ...saveData.worldSim,
+        businesses: saveData.worldSim.businesses.map((b) =>
+          b.id === businessId
+            ? { ...b, level: b.level + 1, marketShare: Math.min(95, b.marketShare + 7) }
+            : b
+        ),
+      };
+      persistProgress({ cash: saveData.cash - cost, worldSim: nextWorld }, true);
+      showToast(`${biz.name} expanded to Level ${biz.level + 1}! Market share +7%.`);
+    } else if (action === 'hire') {
+      if (biz.employees >= biz.maxEmployees) return;
+      if (saveData.cash < 400) {
+        showToast('Need ₹400 onboarding fee to hire staff.');
+        return;
+      }
+      soundEngine.playSfx('cash');
+      const nextWorld: DynamicWorldState = {
+        ...saveData.worldSim,
+        businesses: saveData.worldSim.businesses.map((b) =>
+          b.id === businessId ? { ...b, employees: b.employees + 1 } : b
+        ),
+      };
+      persistProgress({ cash: saveData.cash - 400, worldSim: nextWorld }, true);
+      showToast(`Hired staff at ${biz.name} (${biz.employees + 1}/${biz.maxEmployees}).`);
+    } else if (action === 'fire') {
+      if (biz.employees <= 1) return;
+      const nextWorld: DynamicWorldState = {
+        ...saveData.worldSim,
+        businesses: saveData.worldSim.businesses.map((b) =>
+          b.id === businessId ? { ...b, employees: b.employees - 1 } : b
+        ),
+      };
+      persistProgress({ worldSim: nextWorld }, true);
+      showToast(`Reduced staff at ${biz.name} (${biz.employees - 1}/${biz.maxEmployees}).`);
+    }
+  };
+
+  const handleRunElection = () => {
+    if (saveData.cash < 3000) {
+      showToast('Need ₹3,000 campaign budget to contest the Indrapur Election.');
+      return;
+    }
+    const res = computeElectionOutcome(
+      saveData.politics.politicalInfluence,
+      saveData.politics.publicReputation,
+      saveData.politics.councilSeats,
+      3000
+    );
+    soundEngine.playSfx('cash');
+    const nextSeats = Math.min(12, saveData.politics.councilSeats + res.seatsGained);
+    const nextPolitics = {
+      ...saveData.politics,
+      councilSeats: nextSeats,
+      politicalInfluence: Math.min(100, saveData.politics.politicalInfluence + (res.won ? 18 : 10)),
+      publicReputation: Math.min(100, saveData.politics.publicReputation + (res.won ? 12 : 6)),
+      mayorName: res.won ? 'Mayor (You)' : saveData.politics.mayorName,
+      playerIsMayor: res.won ? true : saveData.politics.playerIsMayor,
+      rulingParty: res.won ? saveData.politics.playerParty : saveData.politics.rulingParty,
+      electionsWon: saveData.politics.electionsWon + (res.won ? 1 : 0),
+    };
+    persistProgress({ cash: saveData.cash - 3000, politics: nextPolitics }, true);
+    showToast(
+      res.won
+        ? `Election Victory (${res.voteShare}% vote)! You are now Mayor of Indrapur!`
+        : `Campaign gained +${res.seatsGained} seat (${res.voteShare}% vote). Build Influence & run again!`
+    );
+  };
+
+  const handlePoliticalPolicy = (policy: 'tax_cut' | 'patrol_surge' | 'festival' | 'fund_rebuild') => {
+    if (policy === 'tax_cut') {
+      persistProgress(
+        {
+          politics: {
+            ...saveData.politics,
+            taxDiscountActive: !saveData.politics.taxDiscountActive,
+          },
+        },
+        true
+      );
+      showToast(
+        !saveData.politics.taxDiscountActive
+          ? 'Business Tax Cut enacted! +25% Territory Tribute.'
+          : 'Standard business tax rate restored.'
+      );
+    } else if (policy === 'patrol_surge') {
+      if (saveData.cash < 1200) {
+        showToast('Need ₹1,200 civic grant for Police Commissioner.');
+        return;
+      }
+      soundEngine.playSfx('cash');
+      persistProgress(
+        {
+          cash: saveData.cash - 1200,
+          politics: {
+            ...saveData.politics,
+            patrolSurgeActive: true,
+            policeCommissionerOpinion: Math.min(100, saveData.politics.policeCommissionerOpinion + 15),
+          },
+        },
+        true
+      );
+      showToast('Police Commissioner Opinion boosted! Bail discounts active.');
+    } else if (policy === 'festival') {
+      if (saveData.cash < 1500) {
+        showToast('Need ₹1,500 to sponsor Indrapur Utsav Festival.');
+        return;
+      }
+      soundEngine.playSfx('cash');
+      persistProgress(
+        {
+          cash: saveData.cash - 1500,
+          politics: {
+            ...saveData.politics,
+            festivalActive: true,
+            publicReputation: Math.min(100, saveData.politics.publicReputation + 15),
+          },
+        },
+        true
+      );
+      showToast('Indrapur Utsav sponsored! Public Reputation +15%.');
+    } else if (policy === 'fund_rebuild') {
+      engineRef.current?.rebuildAllDestroyedStructures();
+      persistProgress(
+        {
+          destruction: {
+            ...saveData.destruction,
+            buildingsCollapsed: 0,
+            vehiclesWrecked: 0,
+            cityDamagePercent: 0,
+            needsRebuild: false,
+            activeBlackoutSec: 0,
+          },
+          politics: {
+            ...saveData.politics,
+            publicReputation: Math.min(100, saveData.politics.publicReputation + 10),
+          },
+        },
+        true
+      );
+      showToast('Civic engineers restored all Indrapur structures!');
+    }
+  };
+
+  const handleRenameOrg = (name: string) => {
+    persistProgress({ organizationName: name }, true);
+    showToast(`Organization renamed to "${name}"`);
+  };
+
+  const handleChangeMemberRole = (memberId: string, role: OrgMemberRole) => {
+    persistProgress(
+      {
+        orgMembers: saveData.orgMembers.map((m) => (m.id === memberId ? { ...m, role } : m)),
+      },
+      true
+    );
+    showToast(`Updated role to ${role}`);
+  };
+
+  const handleDispatchOrgOp = () => {
+    const payout = 1200 + saveData.orgMembers.length * 250;
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash + payout,
+        politics: {
+          ...saveData.politics,
+          politicalInfluence: Math.min(100, saveData.politics.politicalInfluence + 5),
+        },
+      },
+      true
+    );
+    showToast(`${saveData.organizationName} op succeeded! +₹${payout.toLocaleString('en-IN')}`);
+  };
+
+  const handleRecruitCompanionToOrg = (companionId: string) => {
+    const comp = companions.find((c) => c.id === companionId);
+    if (!comp || saveData.orgMembers.some((m) => m.id === companionId)) return;
+    if (saveData.cash < 1000) {
+      showToast('Need ₹1,000 signing bonus to recruit partner.');
+      return;
+    }
+    soundEngine.playSfx('cash');
+    persistProgress(
+      {
+        cash: saveData.cash - 1000,
+        orgMembers: [
+          ...saveData.orgMembers,
+          {
+            id: comp.id,
+            name: comp.name,
+            role: 'Enforcer',
+            loyalty: Math.max(70, comp.affinity + 25),
+            onMission: false,
+            assignedDistrictId: 'terr_rajwada',
+          },
+        ],
+      },
+      true
+    );
+    showToast(`${comp.name} recruited into ${saveData.organizationName}!`);
+  };
+
   const unreadCount = saveData.messages.filter((m) => !m.read).length;
 
   return (
@@ -1100,45 +2226,204 @@ export default function App() {
 
       {/* Active Gameplay HUD */}
       {screenState === 'playing' && (
-        <GameHUD
+        <div
+          data-testid="live-telemetry-anchor"
+          data-x={Math.round(hud.playerX * 10) / 10}
+          data-y={Math.round(hud.playerY * 10) / 10}
+          data-z={Math.round(hud.playerZ * 10) / 10}
+          data-health={Math.round(saveData.health)}
+          data-stamina={Math.round(hud.stamina)}
+          data-floor={hud.currentFloor}
+          data-rooftop={hud.onRooftop ? '1' : '0'}
+          data-space-phase={hud.spacePhase}
+          data-space-loc={hud.spaceLocation}
+          data-chunks={hud.activeChunks}
+          data-wanted={hud.wantedLevel}
+          data-sitting={hud.isSitting ? '1' : '0'}
+          data-blocking={hud.isBlocking ? '1' : '0'}
+          data-dodging={hud.isDodging ? '1' : '0'}
+          data-weapon={hud.equippedWeapon}
+          data-in-vehicle={hud.inVehicle ? '1' : '0'}
+          data-vehicle-category={hud.vehicleCategory || 'none'}
+          data-speed={hud.speedKmh}
+          data-ambulance={hud.ambulanceActive ? '1' : '0'}
+          data-climbing={hud.isClimbing ? '1' : '0'}
+          data-slope={hud.terrainSlopeDeg}
+          data-ocean-region={hud.oceanRegionId}
+          data-island={hud.currentIslandName || 'none'}
+          data-active-islands={hud.activeIslandCount}
+        >
+          <GameHUD
+            hud={hud}
+            cash={saveData.cash}
+            bankBalance={saveData.bankBalance}
+            health={saveData.health}
+            armor={saveData.armor}
+            helmetDurability={saveData.helmetDurability}
+            energy={saveData.energy}
+            activeJob={activeJob}
+            activeMission={activeMission}
+            completedMissionsCount={Math.max(saveData.completedMissions, saveData.completedMissionIds.length)}
+            muted={muted}
+            unreadMessages={unreadCount}
+            toast={toast}
+            onOpenPhone={() => {
+              setActiveDialogue(null);
+              setWeaponWheelOpen(false);
+              setFullMapOpen(false);
+              setSpaceNavOpen(false);
+              setMissionHubOpen(false);
+              setPhoneOpen(true);
+              setSaveData((prev) => ({
+                ...prev,
+                messages: prev.messages.map((m) => ({ ...m, read: true })),
+              }));
+            }}
+            onOpenMap={() => {
+              setActiveDialogue(null);
+              setWeaponWheelOpen(false);
+              setPhoneOpen(false);
+              setSpaceNavOpen(false);
+              setMissionHubOpen(false);
+              setFullMapOpen(true);
+            }}
+            onOpenSpaceNav={() => {
+              setActiveDialogue(null);
+              setWeaponWheelOpen(false);
+              setPhoneOpen(false);
+              setFullMapOpen(false);
+              setMissionHubOpen(false);
+              setSpaceNavOpen(true);
+            }}
+            onOpenMissionHub={() => {
+              setActiveDialogue(null);
+              setWeaponWheelOpen(false);
+              setPhoneOpen(false);
+              setFullMapOpen(false);
+              setSpaceNavOpen(false);
+              setMissionHubOpen(true);
+            }}
+            onOpenWeaponWheel={() => {
+              setActiveDialogue(null);
+              setPhoneOpen(false);
+              setFullMapOpen(false);
+              setSpaceNavOpen(false);
+              setMissionHubOpen(false);
+              setWeaponWheelOpen(true);
+            }}
+            onCycleCamera={() => engineRef.current?.cycleCameraMode()}
+            onToggleMute={() => {
+              const m = soundEngine.toggleMute();
+              setMuted(m);
+              setMusicState(soundEngine.getMusicState());
+            }}
+            onPause={() => setScreenState('paused')}
+            onMobileInput={handleMobileInput}
+            onJump={() => engineRef.current?.triggerJump()}
+            onToggleSit={() => engineRef.current?.toggleSit()}
+            onInteract={() => engineRef.current?.triggerPrimaryInteract()}
+            onToggleVehicle={() => engineRef.current?.triggerVehicleToggle()}
+            onHorn={() => engineRef.current?.triggerHorn()}
+            onRecoverSunkVehicle={() => engineRef.current?.recoverSunkVehicle()}
+            onPrimaryAttack={() => engineRef.current?.triggerPrimaryAttack()}
+            onKick={() => engineRef.current?.triggerKick()}
+            onBlockChange={(blocking) => engineRef.current?.setBlocking(blocking)}
+            onDodge={() => engineRef.current?.triggerDodge()}
+            onReload={() => engineRef.current?.triggerReload()}
+            onInteriorAction={handleInteriorAction}
+            onUseElevator={(fl) => engineRef.current?.useInteriorElevator(fl)}
+            onToggleInteriorDoor={() => engineRef.current?.toggleInteriorDoor()}
+            onLaunchRocket={() => engineRef.current?.startRocketLaunch()}
+            onToggleMoonWalk={() => engineRef.current?.toggleMoonWalk()}
+            onReturnToEarth={() => engineRef.current?.returnToEarth()}
+            onDockBoat={() => engineRef.current?.dockAtNearestPort()}
+            onEnterShipInterior={() => engineRef.current?.enterCurrentShipInterior()}
+          />
+        </div>
+      )}
+
+      {/* Full-Screen 5x Indrapur Pradesh State Map */}
+      {screenState === 'playing' && fullMapOpen && (
+        <FullMapModal
+          hud={hud}
+          onSetWaypoint={(x, z, label, fastTravel) => {
+            if (fastTravel) {
+              engineRef.current?.teleportPlayer(x, z);
+              showToast(`Fast-traveled to ${label}`);
+            } else {
+              engineRef.current?.setWaypoint({ x, z, label });
+              showToast(`GPS Beacon set to ${label}`);
+            }
+          }}
+          onOpenSpaceNav={() => setSpaceNavOpen(true)}
+          onClose={() => setFullMapOpen(false)}
+        />
+      )}
+
+      {/* ISRA Space Exploration & Orbital Navigation Control */}
+      {screenState === 'playing' && spaceNavOpen && (
+        <SpaceNavModal
           hud={hud}
           cash={saveData.cash}
-          bankBalance={saveData.bankBalance}
-          health={saveData.health}
-          energy={saveData.energy}
-          activeJob={activeJob}
+          spacecraftUnlocked={saveData.spacecraftUnlocked}
+          completedSpaceMissions={saveData.completedSpaceMissions}
+          onUnlockSpacecraft={handleUnlockSpacecraft}
+          onFastTravelSpaceport={() => {
+            engineRef.current?.teleportPlayer(SPACEPORT_POS.x + 8, SPACEPORT_POS.z + 18);
+            showToast('Arrived at ISRA Vikram Spaceport Launchpad!');
+          }}
+          onLaunchRocket={() => engineRef.current?.startRocketLaunch()}
+          onTravelDestination={(dest: SpaceLocationId) => engineRef.current?.travelToSpaceDestination(dest)}
+          onRefuelSpacecraft={() => engineRef.current?.refuelSpacecraft()}
+          onReturnToEarth={() => engineRef.current?.returnToEarth()}
+          onClose={() => setSpaceNavOpen(false)}
+        />
+      )}
+
+      {/* 200-Mission Command Center [J] */}
+      {screenState === 'playing' && missionHubOpen && (
+        <MissionHubModal
           activeMission={activeMission}
-          muted={muted}
-          unreadMessages={unreadCount}
-          toast={toast}
-          onOpenPhone={() => {
-            setActiveDialogue(null);
+          activeMissionDistMeters={hud.activeMissionDistMeters}
+          completedMissionIds={saveData.completedMissionIds}
+          missionHistory={saveData.missionHistory}
+          onStartMission={handleStartMission}
+          onCancelMission={handleCancelMission}
+          onClose={() => setMissionHubOpen(false)}
+        />
+      )}
+
+      {/* GTA-Style 13-Weapon Inventory & Selector [Q] */}
+      {screenState === 'playing' && weaponWheelOpen && !phoneOpen && (
+        <WeaponWheelModal
+          equippedWeapon={saveData.equippedWeapon}
+          ownedWeapons={saveData.weapons}
+          narmadaUnlocked={saveData.narmadaUnlocked}
+          onSelectWeapon={handleEquipWeapon}
+          onActivateNarmada={handleActivateNarmada}
+          onLaunchNarmadaUnlockMission={() => handleStartMission('miss_narmada_unlock')}
+          onOpenWeaponShop={() => {
+            setWeaponWheelOpen(false);
+            setPhoneApp('weapons');
             setPhoneOpen(true);
-            setSaveData((prev) => ({
-              ...prev,
-              messages: prev.messages.map((m) => ({ ...m, read: true })),
-            }));
           }}
-          onOpenMap={() => {
-            setActiveDialogue(null);
-            setPhoneApp('maps');
-            setPhoneOpen(true);
+          onClose={() => setWeaponWheelOpen(false)}
+        />
+      )}
+
+      {/* Fictional Narmada Bomb Aftermath Statistics Modal */}
+      {screenState === 'playing' && narmadaStatsModal && (
+        <NarmadaStatsModal
+          stats={narmadaStatsModal}
+          onStartRebuildMission={() => {
+            setNarmadaStatsModal(null);
+            handleStartMission('miss_city_rebuild');
           }}
-          onCycleCamera={() => engineRef.current?.cycleCameraMode()}
-          onToggleMute={() => {
-            const m = soundEngine.toggleMute();
-            setMuted(m);
-            setMusicState(soundEngine.getMusicState());
+          onInstantRebuild={() => {
+            setNarmadaStatsModal(null);
+            handlePoliticalPolicy('fund_rebuild');
           }}
-          onPause={() => setScreenState('paused')}
-          onMobileInput={handleMobileInput}
-          onJump={() => engineRef.current?.triggerJump()}
-          onToggleSit={() => engineRef.current?.toggleSit()}
-          onInteract={() => engineRef.current?.triggerPrimaryInteract()}
-          onToggleVehicle={() => engineRef.current?.triggerVehicleToggle()}
-          onHorn={() => engineRef.current?.triggerHorn()}
-          onRecoverSunkVehicle={() => engineRef.current?.recoverSunkVehicle()}
-          onInteriorAction={handleInteriorAction}
+          onContinue={() => setNarmadaStatsModal(null)}
         />
       )}
 
@@ -1171,6 +2456,7 @@ export default function App() {
           activeJob={activeJob}
           activeMission={activeMission}
           completedMissions={saveData.completedMissions}
+          completedMissionIds={saveData.completedMissionIds}
           ownedBusinesses={saveData.ownedBusinesses}
           ownedVehicles={saveData.ownedVehicles}
           ownedProperties={saveData.ownedProperties}
@@ -1181,6 +2467,19 @@ export default function App() {
           companions={companions}
           photos={photos}
           musicState={musicState}
+          health={saveData.health}
+          armor={saveData.armor}
+          helmetDurability={saveData.helmetDurability}
+          protectionLevel={saveData.protectionLevel}
+          equippedWeapon={saveData.equippedWeapon}
+          weapons={saveData.weapons}
+          narmadaUnlocked={saveData.narmadaUnlocked}
+          organizationName={saveData.organizationName}
+          orgMembers={saveData.orgMembers}
+          territories={saveData.territories}
+          politics={saveData.politics}
+          destruction={saveData.destruction}
+          worldSim={saveData.worldSim}
           onSetWaypoint={(x, z, label, fastTravel) => {
             if (fastTravel) {
               engineRef.current?.teleportPlayer(x, z);
@@ -1199,6 +2498,7 @@ export default function App() {
           }}
           onStartMission={handleStartMission}
           onCancelMission={handleCancelMission}
+          onOpenMissionHub={() => setMissionHubOpen(true)}
           onBuyBusiness={handleBuyBusiness}
           onCollectSalary={handleCollectSalary}
           onBuyVehicle={handleBuyVehicle}
@@ -1253,6 +2553,31 @@ export default function App() {
             showToast('Photo saved to Gallery!');
           }}
           onDeletePhoto={(id) => setPhotos((prev) => prev.filter((p) => p.id !== id))}
+          onBuyWeapon={handleBuyWeapon}
+          onBuyAmmo={handleBuyAmmo}
+          onUpgradeWeapon={handleUpgradeWeapon}
+          onEquipWeapon={handleEquipWeapon}
+          onActivateNarmada={handleActivateNarmada}
+          onBuyMedicalItem={handleBuyMedicalItem}
+          onCollectTribute={handleCollectTribute}
+          onUpgradeTerritorySecurity={handleUpgradeTerritorySecurity}
+          onSetTerritoryHq={handleSetTerritoryHq}
+          onLaunchDistrictTakeover={handleLaunchDistrictTakeover}
+          onSelectParty={handleSelectParty}
+          onCreatePoliticalParty={handleCreatePoliticalParty}
+          onGivePublicSpeech={handleGivePublicSpeech}
+          onCampaignDistrict={handleCampaignDistrict}
+          onUpdateBudget={handleUpdateBudget}
+          onFundConstruction={handleFundConstruction}
+          onBusinessEmpireAction={handleBusinessEmpireAction}
+          onRunElection={handleRunElection}
+          onPoliticalPolicy={handlePoliticalPolicy}
+          onRenameOrg={handleRenameOrg}
+          onChangeMemberRole={handleChangeMemberRole}
+          onDispatchOrgOp={handleDispatchOrgOp}
+          onRecruitCompanionToOrg={handleRecruitCompanionToOrg}
+          onOpenFullMap={() => setFullMapOpen(true)}
+          onOpenSpaceNav={() => setSpaceNavOpen(true)}
         />
       )}
 
@@ -1267,6 +2592,7 @@ export default function App() {
           cash={saveData.cash}
           completedJobs={saveData.completedJobs}
           completedMissions={saveData.completedMissions}
+          buildingsCollapsed={hud.buildingsCollapsed}
           onResume={() => setScreenState('playing')}
           onSelectGraphics={handleSelectGraphics}
           onSelectPedestrianDensity={handleSelectPedestrianDensity}
@@ -1297,23 +2623,56 @@ export default function App() {
             setScreenState('playing');
             showToast('Kotwali Patrol Alert! Evade or visit Police Thana.');
           }}
+          onRebuildCity={() => {
+            handlePoliticalPolicy('fund_rebuild');
+            setScreenState('playing');
+          }}
           onQuitToTitle={() => {
             persistProgress({ hour: hud.hour, day: hud.day, weather: hud.weather }, true);
             setPhoneOpen(false);
+            setWeaponWheelOpen(false);
             setActiveDialogue(null);
             setScreenState('title');
           }}
         />
       )}
 
-      {/* Detained / Release Outcome Modal */}
+      {/* Detained / Bail / Hospital Recovery Modal */}
       {screenState === 'gameover' && outcomeSnapshot && (
         <OutcomeModal
+          kind={outcomeSnapshot.kind}
           title={outcomeSnapshot.title}
           subtitle={outcomeSnapshot.subtitle}
           finePaid={outcomeSnapshot.finePaid}
+          bailCost={outcomeSnapshot.bailCost}
+          politicalDiscountApplied={outcomeSnapshot.politicalDiscountApplied}
           cashRemaining={outcomeSnapshot.cashRemaining}
           completedJobs={outcomeSnapshot.completedJobs}
+          onPayBail={() => {
+            const paid = Math.min(outcomeSnapshot.bailCost, saveDataRef.current.cash);
+            persistProgress({ cash: saveDataRef.current.cash - paid }, true);
+            engineRef.current?.clearWantedLevel();
+            setOutcomeSnapshot(null);
+            setScreenState('playing');
+            showToast(`Posted ₹${paid.toLocaleString('en-IN')} bail at Kotwali Thana.`);
+          }}
+          onServeTime={() => {
+            const reduced = Math.min(
+              Math.round(outcomeSnapshot.bailCost * 0.5),
+              saveDataRef.current.cash
+            );
+            const nextH = (hud.hour + 6) % 24;
+            const nextD = hud.day + (hud.hour + 6 >= 24 ? 1 : 0);
+            engineRef.current?.setClock(nextH, nextD);
+            engineRef.current?.clearWantedLevel();
+            persistProgress(
+              { cash: saveDataRef.current.cash - reduced, hour: nextH, day: nextD },
+              true
+            );
+            setOutcomeSnapshot(null);
+            setScreenState('playing');
+            showToast(`Served 6 hours (+50% fine discount). Released on Day ${nextD}!`);
+          }}
           onContinue={() => {
             setOutcomeSnapshot(null);
             setScreenState('playing');

@@ -5,26 +5,39 @@ import {
   BankTransaction,
   CharacterAppearance,
   CompanionState,
+  DestructionStats,
+  DistrictTerritoryState,
+  DynamicWorldState,
   GalleryPhoto,
+  OrgMemberRole,
+  OrgMemberState,
   OwnedVehicle,
+  OwnedWeaponState,
   PlayableVehicleType,
+  PoliticalState,
   SavedOutfit,
   SmartphoneAppId,
   SmsMessage,
   VehicleCategory,
+  WeaponId,
 } from '../game/types';
 import {
   FURNITURE_CATALOG,
   JOB_CATALOG,
   LANDMARKS,
+  MEDICAL_CATALOG,
   MISSION_CATALOG,
   OUTFIT_CATALOG,
+  POLITICAL_PARTIES,
   PROPERTY_CATALOG,
   RADIO_STATIONS,
   VEHICLE_CATALOG,
   VEHICLE_COLORS,
+  WEAPON_CATALOG,
 } from '../game/worldData';
-import { formatClock } from '../game/worldLogic';
+import { computeTerritoryTribute, formatClock } from '../game/worldLogic';
+import { computeBusinessEmpireSummary } from '../game/worldSim';
+import { isMissionUnlocked } from '../game/missions200';
 import { MusicPlayerState } from '../game/audio';
 
 interface SmartphoneModalProps {
@@ -40,6 +53,7 @@ interface SmartphoneModalProps {
   activeJob: ActiveJobState | null;
   activeMission: ActiveMissionState | null;
   completedMissions: number;
+  completedMissionIds: string[];
   ownedBusinesses: string[];
   ownedVehicles: OwnedVehicle[];
   ownedProperties: string[];
@@ -50,11 +64,25 @@ interface SmartphoneModalProps {
   companions: CompanionState[];
   photos: GalleryPhoto[];
   musicState: MusicPlayerState;
+  health: number;
+  armor: number;
+  helmetDurability: number;
+  protectionLevel: number;
+  equippedWeapon: WeaponId;
+  weapons: OwnedWeaponState[];
+  narmadaUnlocked: boolean;
+  organizationName: string;
+  orgMembers: OrgMemberState[];
+  territories: DistrictTerritoryState[];
+  politics: PoliticalState;
+  destruction: DestructionStats;
+  worldSim: DynamicWorldState;
   onSetWaypoint: (x: number, z: number, label: string, fastTravel: boolean) => void;
   onAcceptJob: (jobId: string) => void;
   onCancelJob: () => void;
   onStartMission: (missionId: string) => void;
   onCancelMission: () => void;
+  onOpenMissionHub: () => void;
   onBuyBusiness: (jobId: string) => void;
   onCollectSalary: () => void;
   onBuyVehicle: (type: PlayableVehicleType, color: string) => void;
@@ -79,12 +107,45 @@ interface SmartphoneModalProps {
   ) => void;
   onCapturePhoto: () => void;
   onDeletePhoto: (id: string) => void;
+  onBuyWeapon: (weaponId: WeaponId) => void;
+  onBuyAmmo: (weaponId: WeaponId) => void;
+  onUpgradeWeapon: (weaponId: WeaponId) => void;
+  onEquipWeapon: (weaponId: WeaponId) => void;
+  onActivateNarmada: () => void;
+  onBuyMedicalItem: (
+    itemId: 'medkit' | 'kevlar_armor' | 'tactical_helmet' | 'stamina_tonic' | 'protection_upgrade'
+  ) => void;
+  onCollectTribute: () => void;
+  onUpgradeTerritorySecurity: (territoryId: string) => void;
+  onSetTerritoryHq: (territoryId: string) => void;
+  onLaunchDistrictTakeover: (territoryId: string) => void;
+  onSelectParty: (party: string) => void;
+  onCreatePoliticalParty: (name: string) => void;
+  onGivePublicSpeech: () => void;
+  onCampaignDistrict: () => void;
+  onUpdateBudget: (key: keyof DynamicWorldState['budgetAllocation'], delta: number) => void;
+  onFundConstruction: (projectId: string) => void;
+  onBusinessEmpireAction: (businessId: string, action: 'buy' | 'expand' | 'hire' | 'fire') => void;
+  onRunElection: () => void;
+  onPoliticalPolicy: (policy: 'tax_cut' | 'patrol_surge' | 'festival' | 'fund_rebuild') => void;
+  onRenameOrg: (name: string) => void;
+  onChangeMemberRole: (memberId: string, role: OrgMemberRole) => void;
+  onDispatchOrgOp: () => void;
+  onRecruitCompanionToOrg: (companionId: string) => void;
+  onOpenFullMap: () => void;
+  onOpenSpaceNav: () => void;
 }
 
 const APP_TILES: { id: SmartphoneAppId; label: string; color: string; icon: string }[] = [
   { id: 'maps', label: 'Maps GPS', color: '#0f766e', icon: '🗺' },
-  { id: 'missions', label: 'Missions', color: '#991b1b', icon: '🎯' },
-  { id: 'jobs', label: 'Jobs', color: '#d97706', icon: '💼' },
+  { id: 'space', label: 'ISRA Space', color: '#0891b2', icon: '🚀' },
+  { id: 'missions', label: '200 Missions', color: '#991b1b', icon: '🎯' },
+  { id: 'weapons', label: 'Weapons', color: '#dc2626', icon: '🔫' },
+  { id: 'medical', label: 'Medical', color: '#059669', icon: '🏥' },
+  { id: 'territory', label: 'Territory', color: '#ea580c', icon: '🏴' },
+  { id: 'politics', label: 'Politics', color: '#4f46e5', icon: '🏛' },
+  { id: 'organization', label: 'Syndicate', color: '#7e22ce', icon: '👑' },
+  { id: 'jobs', label: 'Business', color: '#d97706', icon: '💼' },
   { id: 'vehicles', label: 'Vehicles', color: '#b91c1c', icon: '🏎' },
   { id: 'properties', label: 'Homes', color: '#9a3412', icon: '🏠' },
   { id: 'wardrobe', label: 'Style', color: '#be185d', icon: '👘' },
@@ -94,6 +155,14 @@ const APP_TILES: { id: SmartphoneAppId; label: string; color: string; icon: stri
   { id: 'messages', label: 'Messages', color: '#0284c7', icon: '💬' },
   { id: 'camera', label: 'Camera', color: '#475569', icon: '📷' },
   { id: 'gallery', label: 'Gallery', color: '#b45309', icon: '🖼' },
+];
+
+const ORG_ROLES: OrgMemberRole[] = [
+  'Enforcer',
+  'Driver',
+  'Business Manager',
+  'Scout',
+  'Bodyguard',
 ];
 
 export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
@@ -110,6 +179,7 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
     activeJob,
     activeMission,
     completedMissions,
+    completedMissionIds,
     ownedBusinesses,
     ownedVehicles,
     ownedProperties,
@@ -120,6 +190,19 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
     companions,
     photos,
     musicState,
+    health,
+    armor,
+    helmetDurability,
+    protectionLevel,
+    equippedWeapon,
+    weapons,
+    narmadaUnlocked,
+    organizationName,
+    orgMembers,
+    territories,
+    politics,
+    destruction,
+    worldSim,
   } = props;
 
   const [selectedColor, setSelectedColor] = useState(VEHICLE_COLORS[0].hex);
@@ -127,6 +210,18 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
   const [bankAmount, setBankAmount] = useState('1000');
   const [presetName, setPresetName] = useState('');
   const [propTab, setPropTab] = useState<'homes' | 'furniture'>('homes');
+  const [orgNameDraft, setOrgNameDraft] = useState(organizationName);
+  const [customPartyDraft, setCustomPartyDraft] = useState('');
+  const [jobsTab, setJobsTab] = useState<'empire' | 'gigs'>('empire');
+
+  const ownedWeaponMap = new Map(weapons.map((w) => [w.id, w]));
+  const ownedDistrictCount = territories.filter((t) => t.owner === 'player').length;
+  const hourlyTribute = computeTerritoryTribute(territories, politics.taxDiscountActive);
+  const empireSummary = computeBusinessEmpireSummary(
+    worldSim.businesses,
+    worldSim.economicGrowthRate,
+    politics.taxDiscountActive
+  );
 
   const passiveDailyTotal = JOB_CATALOG.filter(
     (j) => j.isBusiness && ownedBusinesses.includes(j.id)
@@ -200,7 +295,14 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
                   <button
                     key={app.id}
                     type="button"
-                    onClick={() => onSelectApp(app.id)}
+                    onClick={() => {
+                      if (app.id === 'space') {
+                        onClose();
+                        props.onOpenSpaceNav();
+                      } else {
+                        onSelectApp(app.id);
+                      }
+                    }}
                     className="flex flex-col items-center justify-center gap-1.5 py-3 px-2 rounded-2xl bg-[#221913] hover:bg-[#2d2119] border border-[#e8b86d]/25 cursor-pointer"
                   >
                     <span
@@ -219,8 +321,18 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
           {/* MAPS & GPS */}
           {openApp === 'maps' && (
             <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  props.onOpenFullMap();
+                }}
+                className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-stone-950 font-extrabold text-xs uppercase tracking-wide cursor-pointer"
+              >
+                Open Full 5x State Interactive Map
+              </button>
               <p className="text-xs text-[#d6b68d] mb-1">
-                Tap a landmark in Indrapur to set a golden GPS beacon or take a quick city auto.
+                Tap a landmark in Indrapur Pradesh to set a golden GPS beacon or fast travel.
               </p>
               {LANDMARKS.map((lm) => (
                 <div
@@ -252,13 +364,27 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
             </div>
           )}
 
-          {/* MISSIONS (Fictional Open-World Challenges) */}
+          {/* MISSIONS (200 Open-World Campaign Missions) */}
           {openApp === 'missions' && (
-            <div className="flex flex-col gap-2.5">
+            <div className="flex flex-col gap-2.5" data-testid="phone-missions-app">
               <div className="p-2.5 rounded-xl bg-[#241a13] border border-[#e8b86d]/30 flex items-center justify-between text-xs">
-                <span className="text-[#d6b68d]">Completed Missions</span>
-                <span className="font-display font-bold text-[#fbbf24] tabular-nums">{completedMissions}</span>
+                <span className="text-[#d6b68d]">Campaign Progress</span>
+                <span className="font-display font-bold text-[#fbbf24] tabular-nums">
+                  {Math.max(completedMissions, completedMissionIds.length)} / {MISSION_CATALOG.length}
+                </span>
               </div>
+
+              <button
+                type="button"
+                data-testid="phone-open-mission-hub"
+                onClick={() => {
+                  onClose();
+                  props.onOpenMissionHub();
+                }}
+                className="w-full py-2.5 rounded-xl bg-[#b91c1c] hover:bg-[#dc2626] text-white font-display font-bold text-xs uppercase tracking-wider cursor-pointer"
+              >
+                Open 200-Mission Command Center [J]
+              </button>
 
               {activeMission && (
                 <div className="p-3 rounded-xl bg-[#3b1515] border border-[#f87171]/60 flex flex-col gap-1.5">
@@ -279,136 +405,295 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
                 </div>
               )}
 
-              {MISSION_CATALOG.map((m) => (
-                <div
-                  key={m.id}
-                  className="p-3 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-bold text-[#fff6ea]">{m.title}</div>
-                      <div className="text-[11px] text-[#cbb092]">
-                        {m.giver} · {m.checkpoints.length} stage{m.checkpoints.length > 1 ? 's' : ''}
-                      </div>
-                    </div>
-                    <span className="text-xs font-bold text-[#fbbf24] tabular-nums shrink-0">
-                      ₹{m.reward.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5 text-[10px]">
-                    {m.timeLimitSec && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#3b2214] text-[#fde68a] font-semibold">
-                        Timer {m.timeLimitSec}s
-                      </span>
-                    )}
-                    {m.wantedStars && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#451a1a] text-[#fca5a5] font-semibold">
-                        Police {'★'.repeat(m.wantedStars)}
-                      </span>
-                    )}
-                    {m.spawnVehicleType && (
-                      <span className="px-1.5 py-0.5 rounded bg-[#14332b] text-[#5eead4] font-semibold">
-                        Vehicle Provided
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-[#e3cba9]">{m.description}</p>
-                  <button
-                    type="button"
-                    onClick={() => props.onStartMission(m.id)}
-                    className="mt-1 py-1.5 rounded-lg bg-[#b91c1c] hover:bg-[#dc2626] text-white text-xs font-bold uppercase tracking-wide cursor-pointer"
-                  >
-                    Start Mission
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
+              <div className="text-[10px] uppercase tracking-wider text-[#d6b68d]">
+                Quick-Launch Unlocked Missions
+              </div>
 
-          {/* JOBS & BUSINESSES */}
-          {openApp === 'jobs' && (
-            <div className="flex flex-col gap-2.5">
-              {activeJob && (
-                <div className="p-3 rounded-xl bg-[#382312] border border-[#f59e0b] flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-[#fbbf24]">ACTIVE: {activeJob.title}</span>
-                    <button
-                      type="button"
-                      onClick={props.onCancelJob}
-                      className="text-[11px] text-[#fca5a5] underline cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                  <div className="text-xs text-[#f5e6d3]">
-                    {activeJob.stage === 'pickup' ? 'Go to Pickup:' : 'Deliver to:'}{' '}
-                    <strong>{activeJob.targetLabel}</strong> (Reward ₹{activeJob.reward})
-                  </div>
-                </div>
-              )}
-
-              {passiveDailyTotal > 0 && (
-                <div className="p-2.5 rounded-xl bg-[#14332b] border border-[#2dd4bf]/40 flex items-center justify-between">
-                  <div>
-                    <div className="text-xs font-bold text-[#5eead4]">Business Profits</div>
-                    <div className="text-[11px] text-[#ccfbf1]">
-                      ₹{passiveDailyTotal.toLocaleString('en-IN')} ready to claim
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={props.onCollectSalary}
-                    className="px-3 py-1.5 rounded-lg bg-[#0d9488] text-white text-xs font-bold cursor-pointer"
-                  >
-                    Collect
-                  </button>
-                </div>
-              )}
-
-              {JOB_CATALOG.map((job) => {
-                const isBizOwned = job.isBusiness && ownedBusinesses.includes(job.id);
-                return (
+              {MISSION_CATALOG.filter((m) => isMissionUnlocked(m, completedMissionIds))
+                .slice(0, 18)
+                .map((m) => (
                   <div
-                    key={job.id}
+                    key={m.id}
                     className="p-3 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <div className="text-xs font-bold text-[#fff6ea]">{job.title}</div>
-                        <div className="text-[11px] text-[#cbb092]">{job.employer}</div>
+                        <div className="text-xs font-bold text-[#fff6ea]">{m.title}</div>
+                        <div className="text-[11px] text-[#cbb092]">
+                          {m.giver} · {m.checkpoints.length} stage{m.checkpoints.length > 1 ? 's' : ''}
+                        </div>
                       </div>
-                      <span className="text-xs font-bold text-[#fbbf24] tabular-nums">
-                        {job.isBusiness
-                          ? `₹${(job.businessCost || 0).toLocaleString('en-IN')}`
-                          : `₹${job.basePay}+`}
+                      <span className="text-xs font-bold text-[#fbbf24] tabular-nums shrink-0">
+                        ₹{m.reward.toLocaleString('en-IN')}
                       </span>
                     </div>
-                    <p className="text-[11px] text-[#e3cba9]">{job.description}</p>
-                    {job.isBusiness ? (
-                      <button
-                        type="button"
-                        disabled={isBizOwned}
-                        onClick={() => props.onBuyBusiness(job.id)}
-                        className={`mt-1 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                          isBizOwned
-                            ? 'bg-[#2c221b] text-[#94a3b8] cursor-default'
-                            : 'bg-[#0f766e] text-white'
+                    <p className="text-[11px] text-[#e3cba9]">{m.description}</p>
+                    <button
+                      type="button"
+                      onClick={() => props.onStartMission(m.id)}
+                      className="mt-1 py-1.5 rounded-lg bg-[#b91c1c] hover:bg-[#dc2626] text-white text-xs font-bold uppercase tracking-wide cursor-pointer"
+                    >
+                      Start Mission
+                    </button>
+                  </div>
+                ))}
+            </div>
+          )}
+
+          {/* BUSINESS EMPIRE & JOBS */}
+          {openApp === 'jobs' && (
+            <div className="flex flex-col gap-2.5" data-testid="phone-jobs-app">
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  data-testid="jobs-tab-empire"
+                  onClick={() => setJobsTab('empire')}
+                  className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                    jobsTab === 'empire' ? 'bg-[#d97706] text-[#140d08]' : 'bg-[#261c15] text-[#e8d5bd]'
+                  }`}
+                >
+                  Business Empire ({empireSummary.ownedCount}/{worldSim.businesses.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="jobs-tab-gigs"
+                  onClick={() => setJobsTab('gigs')}
+                  className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                    jobsTab === 'gigs' ? 'bg-[#d97706] text-[#140d08]' : 'bg-[#261c15] text-[#e8d5bd]'
+                  }`}
+                >
+                  City Jobs & Shops
+                </button>
+              </div>
+
+              {jobsTab === 'empire' ? (
+                <>
+                  {/* Live Business Empire P&L Dashboard */}
+                  <div
+                    className="p-3 rounded-xl bg-[#112622] border border-[#2dd4bf]/45 flex flex-col gap-2"
+                    data-testid="business-empire-pnl"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase tracking-wider text-[#99f6e4] font-bold">
+                        Live Empire P&amp;L · Growth x{worldSim.economicGrowthRate.toFixed(2)}
+                      </span>
+                      <span className="text-[10px] text-[#5eead4] font-bold">
+                        {empireSummary.totalEmployees} Staff
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5 text-center">
+                      <div className="p-1.5 rounded-lg bg-[#0d1f1c]">
+                        <div className="text-[9px] text-[#99f6e4] uppercase">Gross/hr</div>
+                        <div className="font-display font-bold text-xs text-[#4ade80] tabular-nums">
+                          ₹{empireSummary.grossRevenuePerHour.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div className="p-1.5 rounded-lg bg-[#0d1f1c]">
+                        <div className="text-[9px] text-[#99f6e4] uppercase">Cost/hr</div>
+                        <div className="font-display font-bold text-xs text-[#fca5a5] tabular-nums">
+                          ₹{empireSummary.totalExpensesPerHour.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div className="p-1.5 rounded-lg bg-[#0d1f1c]">
+                        <div className="text-[9px] text-[#99f6e4] uppercase">Net/hr</div>
+                        <div className="font-display font-bold text-xs text-[#fbbf24] tabular-nums">
+                          ₹{empireSummary.netProfitPerHour.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-[#ccfbf1]">
+                      <span>Avg Market Share: {empireSummary.avgMarketShare}%</span>
+                      <span>Auto-deposited hourly to Bank</span>
+                    </div>
+                  </div>
+
+                  {worldSim.businesses.map((biz) => {
+                    const expandCost = Math.round(biz.purchaseCost * 0.45 * biz.level);
+                    return (
+                      <div
+                        key={biz.id}
+                        data-testid={`enterprise-card-${biz.id}`}
+                        className={`p-3 rounded-xl border flex flex-col gap-2 ${
+                          biz.owned
+                            ? 'bg-[#192620] border-[#34d399]/40'
+                            : 'bg-[#221913] border-[#e8b86d]/25'
                         }`}
                       >
-                        {isBizOwned ? 'Owned Business' : `Buy Business (₹${job.businessCost})`}
-                      </button>
-                    ) : (
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-bold text-[#fff6ea] flex items-center gap-1.5 flex-wrap">
+                              <span>{biz.name}</span>
+                              <span className="px-1.5 py-0.5 rounded bg-[#2d2119] text-[9px] text-[#fbbf24] uppercase">
+                                {biz.type}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-[#cbb092]">{biz.district}</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => props.onSetWaypoint(biz.x, biz.z, biz.name, false)}
+                            className="px-2 py-0.5 rounded bg-[#33251c] text-[10px] text-[#fde68a] font-semibold cursor-pointer shrink-0"
+                          >
+                            GPS
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[10px] text-[#e3cba9]">
+                          <span>Base Rev: ₹{biz.baseRevenuePerHour}/hr</span>
+                          <span>
+                            Rival: {biz.rivalName} ({biz.rivalStrength})
+                          </span>
+                        </div>
+
+                        {biz.owned ? (
+                          <>
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-[#86efac] font-bold">
+                                Level {biz.level}/5 · Staff {biz.employees}/{biz.maxEmployees}
+                              </span>
+                              <span className="text-[#fbbf24] font-bold tabular-nums">
+                                Share {biz.marketShare}%
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-[#131a16] overflow-hidden">
+                              <div
+                                className="h-full bg-[#22c55e]"
+                                style={{ width: `${biz.marketShare}%` }}
+                              />
+                            </div>
+                            <div className="grid grid-cols-3 gap-1.5">
+                              <button
+                                type="button"
+                                data-testid={`biz-expand-${biz.id}`}
+                                disabled={biz.level >= 5}
+                                onClick={() => props.onBusinessEmpireAction(biz.id, 'expand')}
+                                className={`py-1.5 rounded-lg text-[10px] font-bold cursor-pointer ${
+                                  biz.level >= 5
+                                    ? 'bg-[#2c221b] text-[#94a3b8]'
+                                    : 'bg-[#d97706] text-[#140d08]'
+                                }`}
+                              >
+                                {biz.level >= 5 ? 'Max Lv' : `Expand ₹${expandCost.toLocaleString('en-IN')}`}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`biz-hire-${biz.id}`}
+                                disabled={biz.employees >= biz.maxEmployees}
+                                onClick={() => props.onBusinessEmpireAction(biz.id, 'hire')}
+                                className="py-1.5 rounded-lg bg-[#0f766e] text-white text-[10px] font-bold cursor-pointer"
+                              >
+                                Hire +1 (₹400)
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`biz-fire-${biz.id}`}
+                                disabled={biz.employees <= 1}
+                                onClick={() => props.onBusinessEmpireAction(biz.id, 'fire')}
+                                className="py-1.5 rounded-lg bg-[#3b2214] text-[#fca5a5] text-[10px] font-bold cursor-pointer"
+                              >
+                                Fire -1
+                              </button>
+                            </div>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`biz-buy-${biz.id}`}
+                            onClick={() => props.onBusinessEmpireAction(biz.id, 'buy')}
+                            className="py-1.5 rounded-lg bg-[#0f766e] hover:bg-[#14b8a6] text-white text-xs font-bold cursor-pointer"
+                          >
+                            Acquire Enterprise · ₹{biz.purchaseCost.toLocaleString('en-IN')}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
+              ) : (
+                <>
+                  {activeJob && (
+                    <div className="p-3 rounded-xl bg-[#382312] border border-[#f59e0b] flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-[#fbbf24]">ACTIVE: {activeJob.title}</span>
+                        <button
+                          type="button"
+                          onClick={props.onCancelJob}
+                          className="text-[11px] text-[#fca5a5] underline cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      <div className="text-xs text-[#f5e6d3]">
+                        {activeJob.stage === 'pickup' ? 'Go to Pickup:' : 'Deliver to:'}{' '}
+                        <strong>{activeJob.targetLabel}</strong> (Reward ₹{activeJob.reward})
+                      </div>
+                    </div>
+                  )}
+
+                  {passiveDailyTotal > 0 && (
+                    <div className="p-2.5 rounded-xl bg-[#14332b] border border-[#2dd4bf]/40 flex items-center justify-between">
+                      <div>
+                        <div className="text-xs font-bold text-[#5eead4]">Local Shop Profits</div>
+                        <div className="text-[11px] text-[#ccfbf1]">
+                          ₹{passiveDailyTotal.toLocaleString('en-IN')} ready to claim
+                        </div>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => props.onAcceptJob(job.id)}
-                        className="mt-1 py-1.5 rounded-lg bg-[#d97706] text-[#140d08] text-xs font-bold cursor-pointer"
+                        onClick={props.onCollectSalary}
+                        className="px-3 py-1.5 rounded-lg bg-[#0d9488] text-white text-xs font-bold cursor-pointer"
                       >
-                        Accept Job
+                        Collect
                       </button>
-                    )}
-                  </div>
-                );
-              })}
+                    </div>
+                  )}
+
+                  {JOB_CATALOG.map((job) => {
+                    const isBizOwned = job.isBusiness && ownedBusinesses.includes(job.id);
+                    return (
+                      <div
+                        key={job.id}
+                        className="p-3 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-bold text-[#fff6ea]">{job.title}</div>
+                            <div className="text-[11px] text-[#cbb092]">{job.employer}</div>
+                          </div>
+                          <span className="text-xs font-bold text-[#fbbf24] tabular-nums">
+                            {job.isBusiness
+                              ? `₹${(job.businessCost || 0).toLocaleString('en-IN')}`
+                              : `₹${job.basePay}+`}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#e3cba9]">{job.description}</p>
+                        {job.isBusiness ? (
+                          <button
+                            type="button"
+                            disabled={isBizOwned}
+                            onClick={() => props.onBuyBusiness(job.id)}
+                            className={`mt-1 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                              isBizOwned
+                                ? 'bg-[#2c221b] text-[#94a3b8] cursor-default'
+                                : 'bg-[#0f766e] text-white'
+                            }`}
+                          >
+                            {isBizOwned ? 'Owned Shop' : `Buy Shop (₹${job.businessCost})`}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => props.onAcceptJob(job.id)}
+                            className="mt-1 py-1.5 rounded-lg bg-[#d97706] text-[#140d08] text-xs font-bold cursor-pointer"
+                          >
+                            Accept Job
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </>
+              )}
             </div>
           )}
 
@@ -492,11 +777,12 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
                   </div>
                   <span className="text-[10px] text-[#cbb092]">{VEHICLE_CATALOG.length} models</span>
                 </div>
-                <div className="grid grid-cols-4 gap-1 mb-2">
+                <div className="grid grid-cols-5 gap-1 mb-2">
                   {(
                     [
                       { id: 'all', label: 'All' },
                       { id: 'ground', label: 'Ground' },
+                      { id: 'boat', label: 'Ships' },
                       { id: 'air', label: 'Air' },
                       { id: 'rocket', label: 'Rocket' },
                     ] as const
@@ -1094,6 +1380,671 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
                   </div>
                 ))
               )}
+            </div>
+          )}
+
+          {/* WEAPON SHOP & UPGRADES */}
+          {openApp === 'weapons' && (
+            <div className="flex flex-col gap-2.5" data-testid="phone-weapons-app">
+              <div className="p-2.5 rounded-xl bg-[#241a13] border border-[#e8b86d]/30 text-xs flex items-center justify-between">
+                <span className="text-[#d6b68d]">Owned Weapons</span>
+                <span className="font-display font-bold text-[#fbbf24]">
+                  {weapons.length} / {WEAPON_CATALOG.length}
+                </span>
+              </div>
+
+              {WEAPON_CATALOG.map((w) => {
+                const owned = ownedWeaponMap.get(w.id);
+                const isEquipped = equippedWeapon === w.id;
+                const isSuper = Boolean(w.isSuperweapon);
+                const upgradeCost = Math.max(400, Math.round(w.price * 0.45 * (owned?.upgradeLevel || 1)));
+                return (
+                  <div
+                    key={w.id}
+                    className="p-3 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-[#fff6ea] flex items-center gap-1.5 flex-wrap">
+                          <span>{w.name}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-[#33251c] text-[9px] text-[#fbbf24] uppercase">
+                            {w.rarity}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-[#cbb092] mt-0.5">
+                          DMG {Math.round(w.damage * (1 + ((owned?.upgradeLevel || 1) - 1) * 0.2))} · Range {w.range}m
+                          {owned && w.clipSize > 0 ? ` · Ammo ${owned.ammoInClip}/${owned.reserveAmmo}` : ''}
+                        </div>
+                      </div>
+                      {owned && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#14332b] text-[#5eead4] text-[10px] font-bold shrink-0">
+                          Lv {owned.upgradeLevel}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#e3cba9]">{w.description}</p>
+                    <div className="flex flex-wrap gap-1.5 mt-1">
+                      {isSuper ? (
+                        narmadaUnlocked ? (
+                          <button
+                            type="button"
+                            onClick={props.onActivateNarmada}
+                            className="flex-1 py-1.5 rounded-lg bg-[#0891b2] text-white text-xs font-bold cursor-pointer"
+                          >
+                            Activate Narmada Pulse
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => props.onStartMission('miss_narmada_unlock')}
+                            className="flex-1 py-1.5 rounded-lg bg-[#d97706] text-[#140d08] text-xs font-bold cursor-pointer"
+                          >
+                            Start Narmada Unlock Mission
+                          </button>
+                        )
+                      ) : owned ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => props.onEquipWeapon(w.id)}
+                            className={`flex-1 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                              isEquipped
+                                ? 'bg-[#0f766e] text-white'
+                                : 'bg-[#d97706] text-[#140d08]'
+                            }`}
+                          >
+                            {isEquipped ? 'Equipped' : 'Equip'}
+                          </button>
+                          {w.ammoPrice > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => props.onBuyAmmo(w.id)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#2d2119] text-[#86efac] text-[11px] font-semibold cursor-pointer"
+                            >
+                              +Ammo ₹{w.ammoPrice}
+                            </button>
+                          )}
+                          {owned.upgradeLevel < 3 && (
+                            <button
+                              type="button"
+                              onClick={() => props.onUpgradeWeapon(w.id)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#3b2214] text-[#fbbf24] text-[11px] font-semibold cursor-pointer"
+                            >
+                              Up Lv{owned.upgradeLevel + 1} (₹{upgradeCost.toLocaleString('en-IN')})
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => props.onBuyWeapon(w.id)}
+                          className="flex-1 py-1.5 rounded-lg bg-[#b91c1c] hover:bg-[#dc2626] text-white text-xs font-bold cursor-pointer"
+                        >
+                          Buy Weapon · ₹{w.price.toLocaleString('en-IN')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* MEDICAL, ARMOR & PROTECTION */}
+          {openApp === 'medical' && (
+            <div className="flex flex-col gap-2.5" data-testid="phone-medical-app">
+              <div className="p-3 rounded-xl bg-[#112622] border border-[#2dd4bf]/40 grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <div className="text-[10px] uppercase text-[#99f6e4]">Health</div>
+                  <div className="font-display font-bold text-base text-[#fca5a5]">{Math.round(health)}%</div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-[#99f6e4]">Body Armor</div>
+                  <div className="font-display font-bold text-base text-[#7dd3fc]">{Math.round(armor)}%</div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-[#99f6e4]">Tactical Helmet</div>
+                  <div className="font-display font-bold text-sm text-[#bae6fd]">
+                    {helmetDurability > 0 ? `${Math.round(helmetDurability)}%` : 'None'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-[#99f6e4]">Protection Tier</div>
+                  <div className="font-display font-bold text-sm text-[#e9d5ff]">Level {protectionLevel} / 3</div>
+                </div>
+              </div>
+
+              {MEDICAL_CATALOG.map((item) => {
+                const maxed = item.id === 'protection_upgrade' && protectionLevel >= 3;
+                return (
+                  <div
+                    key={item.id}
+                    className="p-3 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-[#fff6ea]">{item.name}</span>
+                      <span className="text-xs font-bold text-[#fbbf24] tabular-nums">
+                        {maxed ? 'MAXED' : `₹${item.price.toLocaleString('en-IN')}`}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#e3cba9]">{item.description}</p>
+                    <button
+                      type="button"
+                      disabled={maxed}
+                      onClick={() => props.onBuyMedicalItem(item.id)}
+                      className={`mt-1 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                        maxed
+                          ? 'bg-[#2c221b] text-[#94a3b8] cursor-default'
+                          : 'bg-[#059669] hover:bg-[#10b981] text-white'
+                      }`}
+                    >
+                      {maxed ? 'Maximum Level Reached' : `Purchase · ₹${item.price.toLocaleString('en-IN')}`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* CITY DOMINATION & TERRITORY CONTROL */}
+          {openApp === 'territory' && (
+            <div className="flex flex-col gap-2.5" data-testid="phone-territory-app">
+              <div className="p-3 rounded-xl bg-[#2a1911] border border-[#fb923c]/50 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-[#fdba74]">
+                    Indrapur Control ({ownedDistrictCount} / {territories.length})
+                  </div>
+                  <div className="font-display font-bold text-lg text-[#fbbf24] tabular-nums">
+                    ₹{hourlyTribute.toLocaleString('en-IN')} / cycle
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={props.onCollectTribute}
+                  className="px-3 py-2 rounded-lg bg-[#ea580c] hover:bg-[#f97316] text-white text-xs font-bold cursor-pointer"
+                >
+                  Collect Tribute
+                </button>
+              </div>
+
+              {territories.map((t) => {
+                const isPlayer = t.owner === 'player';
+                return (
+                  <div
+                    key={t.id}
+                    className="p-3 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-[#fff6ea] flex items-center gap-1.5 flex-wrap">
+                          <span>{t.name}</span>
+                          {t.hasHq && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#fbbf24] text-[#140d08] text-[9px] font-black">
+                              HQ
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] text-[#cbb092]">
+                          {isPlayer ? organizationName : `Rival: ${t.rivalName}`} · Police: {t.policePresence}
+                        </div>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          isPlayer
+                            ? 'bg-[#14532d] text-[#86efac]'
+                            : t.owner === 'rival'
+                              ? 'bg-[#451a1a] text-[#fca5a5]'
+                              : 'bg-[#33251c] text-[#fde68a]'
+                        }`}
+                      >
+                        {t.owner}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center justify-between text-[11px] text-[#e3cba9]">
+                      <span>Influence {t.influence}% · Security Lv {t.securityLevel}/3</span>
+                      <span className="font-bold text-[#fbbf24] tabular-nums">₹{t.hourlyIncome}</span>
+                    </div>
+
+                    <div className="flex gap-1.5 mt-1">
+                      {isPlayer ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={t.securityLevel >= 3}
+                            onClick={() => props.onUpgradeTerritorySecurity(t.id)}
+                            className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
+                              t.securityLevel >= 3
+                                ? 'bg-[#2c221b] text-[#94a3b8]'
+                                : 'bg-[#0f766e] text-white'
+                            }`}
+                          >
+                            {t.securityLevel >= 3 ? 'Max Security' : 'Security +1 (₹2,000)'}
+                          </button>
+                          {!t.hasHq && (
+                            <button
+                              type="button"
+                              onClick={() => props.onSetTerritoryHq(t.id)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#d97706] text-[#140d08] text-[11px] font-bold cursor-pointer"
+                            >
+                              Set HQ (₹3,500)
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => props.onLaunchDistrictTakeover(t.id)}
+                          className="flex-1 py-1.5 rounded-lg bg-[#dc2626] hover:bg-[#ef4444] text-white text-xs font-bold cursor-pointer"
+                        >
+                          Launch Takeover Mission
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* POLITICS, PUBLIC BUDGETS & 3D CITY DEVELOPMENT */}
+          {openApp === 'politics' && (
+            <div className="flex flex-col gap-3" data-testid="phone-politics-app">
+              <div className="p-3 rounded-xl bg-[#1b1c36] border border-[#818cf8]/50 flex flex-col gap-1">
+                <div className="text-[10px] uppercase tracking-wider text-[#a5b4fc]">
+                  Indrapur Vidhan Bhavan (City Hall)
+                </div>
+                <div className="font-display font-bold text-base text-white">
+                  {politics.mayorName} {politics.playerIsMayor ? '(YOU)' : ''}
+                </div>
+                <div className="text-xs text-[#c7d2fe]">
+                  Ruling: <strong>{politics.rulingParty}</strong> · Seats: {politics.councilSeats}/12
+                </div>
+                <div className="text-[11px] text-[#a5b4fc]">
+                  Your Party: <strong className="text-white">{politics.playerParty}</strong>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 text-center">
+                <div className="p-2 rounded-xl bg-[#221913] border border-[#e8b86d]/25">
+                  <div className="text-[9px] uppercase text-[#cbb092]">Public Rep</div>
+                  <div className="font-display font-bold text-sm text-[#4ade80]">{politics.publicReputation}%</div>
+                </div>
+                <div className="p-2 rounded-xl bg-[#221913] border border-[#e8b86d]/25">
+                  <div className="text-[9px] uppercase text-[#cbb092]">Influence</div>
+                  <div className="font-display font-bold text-sm text-[#fbbf24]">{politics.politicalInfluence}%</div>
+                </div>
+                <div className="p-2 rounded-xl bg-[#221913] border border-[#e8b86d]/25">
+                  <div className="text-[9px] uppercase text-[#cbb092]">Police Comm.</div>
+                  <div className="font-display font-bold text-sm text-[#7dd3fc]">
+                    {politics.policeCommissionerOpinion}%
+                  </div>
+                </div>
+              </div>
+
+              {/* Dynamic City State & Citizen Mood */}
+              <div className="p-2.5 rounded-xl bg-[#221913] border border-[#e8b86d]/25 grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <div className="text-[9px] uppercase text-[#cbb092]">Citizen Mood</div>
+                  <div className="font-bold text-[#4ade80]" data-testid="politics-citizen-mood">
+                    {worldSim.citizenMood}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9px] uppercase text-[#cbb092]">City Dev Index</div>
+                  <div className="font-bold text-[#fbbf24] tabular-nums">
+                    {worldSim.cityDevelopmentIndex} / 100
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9px] uppercase text-[#cbb092]">Population</div>
+                  <div className="font-bold text-[#fff6ea] tabular-nums">
+                    {worldSim.cityPopulation.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[9px] uppercase text-[#cbb092]">Public Treasury</div>
+                  <div className="font-bold text-[#7dd3fc] tabular-nums">
+                    ₹{worldSim.publicBudget.toLocaleString('en-IN')}
+                  </div>
+                </div>
+              </div>
+
+              {/* Create Custom Political Party */}
+              <div className="p-2.5 rounded-xl bg-[#221913] border border-[#818cf8]/35 flex flex-col gap-2">
+                <div className="text-[11px] uppercase tracking-wider text-[#a5b4fc] font-bold">
+                  Found Your Own Political Party
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    data-testid="custom-party-input"
+                    value={customPartyDraft}
+                    onChange={(e) => setCustomPartyDraft(e.target.value)}
+                    placeholder="e.g. Indrapur Vikas Sena..."
+                    aria-label="Custom political party name"
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#150f0c] border border-[#818cf8]/40 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    data-testid="create-party-btn"
+                    onClick={() => {
+                      if (!customPartyDraft.trim()) return;
+                      props.onCreatePoliticalParty(customPartyDraft.trim());
+                      setCustomPartyDraft('');
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#4f46e5] hover:bg-[#6366f1] text-white text-xs font-bold cursor-pointer shrink-0"
+                  >
+                    Create
+                  </button>
+                </div>
+                <div className="flex flex-col gap-1">
+                  {POLITICAL_PARTIES.map((party) => (
+                    <button
+                      key={party}
+                      type="button"
+                      onClick={() => props.onSelectParty(party)}
+                      className={`p-1.5 rounded-lg text-left text-[11px] font-semibold border cursor-pointer ${
+                        politics.playerParty === party
+                          ? 'bg-[#312e81] border-[#818cf8] text-white'
+                          : 'bg-[#1a130e] border-[#e8b86d]/20 text-[#e8d5bd]'
+                      }`}
+                    >
+                      {party} {politics.playerParty === party ? '✓' : ''}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Campaigning & Elections */}
+              <div className="flex flex-col gap-1.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="give-speech-btn"
+                    onClick={props.onGivePublicSpeech}
+                    className="py-2 px-2 rounded-xl bg-[#0f766e] hover:bg-[#14b8a6] text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Public Speech ({worldSim.speechesGiven})
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="campaign-district-btn"
+                    onClick={props.onCampaignDistrict}
+                    className="py-2 px-2 rounded-xl bg-[#b45309] hover:bg-[#d97706] text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    Campaign Ward ({worldSim.districtsCampaigned.length})
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={props.onRunElection}
+                  className="py-2 rounded-xl bg-[#4f46e5] hover:bg-[#6366f1] text-white text-xs font-bold uppercase tracking-wide cursor-pointer"
+                >
+                  Run Mayoral Election Campaign (₹3,000)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => props.onStartMission('miss_political_rally')}
+                  className="py-2 rounded-xl bg-[#d97706] text-[#140d08] text-xs font-bold uppercase tracking-wide cursor-pointer"
+                >
+                  Start Political Rally Mission (+Rep &amp; Influence)
+                </button>
+              </div>
+
+              {/* Public Budget Allocation */}
+              <div className="p-2.5 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5">
+                <div className="text-[11px] uppercase tracking-wider text-[#d6b68d] font-bold">
+                  Public Budget Allocation
+                </div>
+                {(
+                  [
+                    { key: 'infrastructure', label: 'Infrastructure' },
+                    { key: 'policing', label: 'Policing' },
+                    { key: 'welfare', label: 'Welfare' },
+                    { key: 'greenEnergy', label: 'Green Energy' },
+                  ] as const
+                ).map((item) => (
+                  <div key={item.key} className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-[#e3cba9] w-24">{item.label}</span>
+                    <div className="flex-1 h-1.5 rounded bg-[#140f0c] overflow-hidden">
+                      <div
+                        className="h-full bg-[#818cf8]"
+                        style={{ width: `${Math.min(100, worldSim.budgetAllocation[item.key] * 1.6)}%` }}
+                      />
+                    </div>
+                    <span className="text-[11px] font-bold text-[#fbbf24] tabular-nums w-8 text-right">
+                      {worldSim.budgetAllocation[item.key]}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => props.onUpdateBudget(item.key, -5)}
+                      className="w-6 h-6 rounded bg-[#2d2119] text-white text-xs font-bold cursor-pointer"
+                    >
+                      -
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => props.onUpdateBudget(item.key, 5)}
+                      className="w-6 h-6 rounded bg-[#4f46e5] text-white text-xs font-bold cursor-pointer"
+                    >
+                      +
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              {/* 3D City Construction & Development Projects */}
+              <div className="flex flex-col gap-2">
+                <div className="text-[11px] uppercase tracking-wider text-[#fbbf24] font-bold">
+                  3D City Construction Projects
+                </div>
+                {worldSim.constructionProjects.map((proj) => (
+                  <div
+                    key={proj.id}
+                    data-testid={`construction-card-${proj.id}`}
+                    className="p-2.5 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-[#fff6ea]">{proj.name}</div>
+                        <div className="text-[10px] text-[#cbb092]">{proj.district}</div>
+                      </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
+                          proj.status === 'completed'
+                            ? 'bg-[#14532d] text-[#86efac]'
+                            : proj.status === 'building'
+                              ? 'bg-[#3b2214] text-[#fcd34d]'
+                              : 'bg-[#2d2119] text-[#cbd5e1]'
+                        }`}
+                      >
+                        {proj.status} {proj.progress}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-[#140f0c] overflow-hidden">
+                      <div
+                        className={`h-full ${proj.status === 'completed' ? 'bg-[#22c55e]' : 'bg-[#f59e0b]'}`}
+                        style={{ width: `${proj.progress}%` }}
+                      />
+                    </div>
+                    <p className="text-[10px] text-[#e3cba9]">{proj.description}</p>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => props.onSetWaypoint(proj.x, proj.z, proj.name, false)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#33251c] text-[#fde68a] text-[10px] font-bold cursor-pointer"
+                      >
+                        GPS
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`fund-project-${proj.id}`}
+                        disabled={proj.status === 'completed'}
+                        onClick={() => props.onFundConstruction(proj.id)}
+                        className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
+                          proj.status === 'completed'
+                            ? 'bg-[#14332b] text-[#6ee7b7]'
+                            : proj.status === 'building'
+                              ? 'bg-[#d97706] text-[#140d08]'
+                              : 'bg-[#0f766e] text-white'
+                        }`}
+                      >
+                        {proj.status === 'completed'
+                          ? 'Built in 3D World ✓'
+                          : proj.status === 'building'
+                            ? 'Boost Build +35% (₹2,500)'
+                            : `Fund Construction (₹${proj.cost.toLocaleString('en-IN')})`}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div>
+                <div className="text-[11px] uppercase tracking-wider text-[#d6b68d] mb-1.5">
+                  Civic Council Decisions
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => props.onPoliticalPolicy('tax_cut')}
+                    className={`p-2 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                      politics.taxDiscountActive
+                        ? 'bg-[#14532d] border-[#4ade80] text-[#bbf7d0]'
+                        : 'bg-[#221913] border-[#e8b86d]/25 text-[#fde68a]'
+                    }`}
+                  >
+                    Business Tax Cut (+25% Tribute)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => props.onPoliticalPolicy('patrol_surge')}
+                    className={`p-2 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                      politics.patrolSurgeActive
+                        ? 'bg-[#1e3a8a] border-[#60a5fa] text-[#bfdbfe]'
+                        : 'bg-[#221913] border-[#e8b86d]/25 text-[#bae6fd]'
+                    }`}
+                  >
+                    Police Commissioner Grant (+15% Comm.)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => props.onPoliticalPolicy('festival')}
+                    className={`p-2 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                      politics.festivalActive
+                        ? 'bg-[#7c2d12] border-[#fb923c] text-[#fed7aa]'
+                        : 'bg-[#221913] border-[#e8b86d]/25 text-[#fdba74]'
+                    }`}
+                  >
+                    Indrapur Utsav Festival (+15% Rep)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => props.onPoliticalPolicy('fund_rebuild')}
+                    className="p-2 rounded-lg text-[11px] font-bold border bg-[#064e3b] border-[#34d399]/50 text-[#a7f3d0] cursor-pointer"
+                  >
+                    {destruction.buildingsCollapsed > 0
+                      ? `Rebuild City (${destruction.buildingsCollapsed} Collapsed)`
+                      : 'Civic Infrastructure Check'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ORGANIZATION & PARTNER RECRUITMENT */}
+          {openApp === 'organization' && (
+            <div className="flex flex-col gap-3" data-testid="phone-organization-app">
+              <div className="p-3 rounded-xl bg-[#271538] border border-[#c084fc]/50 flex flex-col gap-2">
+                <div className="text-[10px] uppercase tracking-wider text-[#d8b4fe]">
+                  Your Organization HQ · {orgMembers.length} Partners
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={orgNameDraft}
+                    onChange={(e) => setOrgNameDraft(e.target.value)}
+                    aria-label="Organization name"
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#140d1d] border border-[#c084fc]/40 text-xs text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (orgNameDraft.trim()) props.onRenameOrg(orgNameDraft.trim());
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#9333ea] text-white text-xs font-bold cursor-pointer"
+                  >
+                    Rename
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={props.onDispatchOrgOp}
+                  className="py-2 rounded-lg bg-[#d97706] text-[#140d08] text-xs font-bold uppercase cursor-pointer"
+                >
+                  Dispatch Syndicate Operation (+₹1,200 & Influence)
+                </button>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <div className="text-[11px] uppercase tracking-wider text-[#fbbf24] font-bold">
+                  Active Roster
+                </div>
+                {orgMembers.map((m) => (
+                  <div
+                    key={m.id}
+                    className="p-2.5 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#fff6ea]">{m.name}</span>
+                      <span className="text-[10px] font-bold text-[#4ade80]">Loyalty {m.loyalty}%</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {ORG_ROLES.map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => props.onChangeMemberRole(m.id, r)}
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                            m.role === r
+                              ? 'bg-[#7e22ce] text-white'
+                              : 'bg-[#2f231b] text-[#cbb092]'
+                          }`}
+                        >
+                          {r}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <div className="text-[11px] uppercase tracking-wider text-[#d6b68d]">
+                  Recruit City Contacts
+                </div>
+                {companions
+                  .filter((c) => !orgMembers.some((m) => m.id === c.id))
+                  .map((c) => (
+                    <div
+                      key={c.id}
+                      className="p-2.5 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex items-center justify-between gap-2"
+                    >
+                      <div>
+                        <div className="text-xs font-bold text-[#fff6ea]">{c.name}</div>
+                        <div className="text-[10px] text-[#cbb092]">{c.role} · Affinity {c.affinity}%</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => props.onRecruitCompanionToOrg(c.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-[#0f766e] text-white text-[11px] font-bold cursor-pointer shrink-0"
+                      >
+                        Recruit (₹1,000)
+                      </button>
+                    </div>
+                  ))}
+              </div>
             </div>
           )}
         </div>

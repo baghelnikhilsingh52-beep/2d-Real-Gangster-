@@ -247,7 +247,19 @@ class SoundEngine {
       | 'thunder'
       | 'shutter'
       | 'splash'
-      | 'rocket',
+      | 'rocket'
+      | 'punch'
+      | 'kick'
+      | 'pistol'
+      | 'rifle'
+      | 'shotgun'
+      | 'sniper'
+      | 'plasma'
+      | 'explosion'
+      | 'reload'
+      | 'smoke'
+      | 'narmada_siren'
+      | 'narmada_blast',
     weight = 1
   ) {
     if (this.muted) return;
@@ -255,6 +267,103 @@ class SoundEngine {
     if (!ctx || !this.masterGain) return;
     const now = ctx.currentTime;
     const pitchJitter = 0.92 + Math.random() * 0.16;
+
+    if (kind === 'punch' || kind === 'kick') {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime((kind === 'kick' ? 165 : 220) * pitchJitter, now);
+      osc.frequency.exponentialRampToValueAtTime(42, now + 0.11);
+      g.gain.setValueAtTime(0.22 * weight, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.14);
+      return;
+    }
+
+    if (kind === 'pistol' || kind === 'rifle' || kind === 'shotgun' || kind === 'sniper') {
+      const dur = kind === 'shotgun' ? 0.24 : kind === 'sniper' ? 0.3 : 0.12;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(
+        (kind === 'sniper' ? 520 : kind === 'shotgun' ? 210 : kind === 'rifle' ? 380 : 440) * pitchJitter,
+        now
+      );
+      osc.frequency.exponentialRampToValueAtTime(48, now + dur);
+      g.gain.setValueAtTime((kind === 'shotgun' || kind === 'sniper' ? 0.26 : 0.18) * weight, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur + 0.02);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + dur + 0.03);
+      return;
+    }
+
+    if (kind === 'plasma') {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1180 * pitchJitter, now);
+      osc.frequency.exponentialRampToValueAtTime(220, now + 0.18);
+      g.gain.setValueAtTime(0.18, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.21);
+      return;
+    }
+
+    if (kind === 'reload' || kind === 'smoke') {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = kind === 'smoke' ? 'triangle' : 'square';
+      osc.frequency.setValueAtTime(kind === 'smoke' ? 420 : 320, now);
+      osc.frequency.linearRampToValueAtTime(kind === 'smoke' ? 180 : 620, now + 0.16);
+      g.gain.setValueAtTime(0.1, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.22);
+      return;
+    }
+
+    if (kind === 'explosion' || kind === 'narmada_blast') {
+      const isMega = kind === 'narmada_blast';
+      const dur = isMega ? 1.8 : 0.55;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(isMega ? 110 : 145, now);
+      osc.frequency.exponentialRampToValueAtTime(18, now + dur);
+      g.gain.setValueAtTime(Math.min(0.45, (isMega ? 0.42 : 0.28) * weight), now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + dur + 0.05);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + dur + 0.08);
+      return;
+    }
+
+    if (kind === 'narmada_siren') {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(320, now);
+      osc.frequency.linearRampToValueAtTime(760, now + 0.45);
+      osc.frequency.linearRampToValueAtTime(320, now + 0.9);
+      g.gain.setValueAtTime(0.16, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.98);
+      return;
+    }
 
     if (kind === 'splash') {
       const osc = ctx.createOscillator();

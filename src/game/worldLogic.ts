@@ -2,17 +2,34 @@ import {
   BankTransaction,
   ColliderAABB,
   CompanionState,
+  DistrictTerritoryState,
+  IslandDef,
+  OceanRegionId,
   PersistentSaveData,
+  PortDef,
+  TreeCollider,
   WeatherType,
 } from './types';
 import {
   createInitialSaveData,
+  GARUDA_BASE_BOUNDS,
+  ISLAND_DEFS,
+  MAINLAND_COAST_END,
+  MAINLAND_COAST_START,
+  OCEAN_FLOOR_Y,
+  OCEAN_REGIONS,
+  OCEAN_WORLD_LIMIT,
+  PORT_DEFS,
   RIVER_BED_Y,
   RIVER_BRIDGE_HALF_WIDTH,
   RIVER_BRIDGE_ZS,
   RIVER_MAX_X,
   RIVER_MIN_X,
+  SATPURA_LAKE_CENTER,
+  VINDHYA_PEAK_CENTER,
+  VINDHYA_PEAK_HEIGHT,
   WATER_SURFACE_Y,
+  WORLD_CHUNK_SIZE,
   WORLD_RADIUS,
 } from './worldData';
 
@@ -199,62 +216,403 @@ export function isOnRiverBridge(x: number, z: number): boolean {
 }
 
 /**
- * Terrain bed elevation (ignoring bridges), used for terrain mesh sculpting and water depth.
+ * Checks whether (x, z) lies on the Mahasagar Grand Island Harbour Bridge (Central Ocean).
  */
-export function terrainBedHeightAt(x: number, z: number): number {
-  if (x > RIVER_MIN_X && x < RIVER_MAX_X) {
-    const bankWidth = 6.5;
-    const distFromLeft = x - RIVER_MIN_X;
-    const distFromRight = RIVER_MAX_X - x;
-    const bankFactor = Math.min(1, Math.min(distFromLeft, distFromRight) / bankWidth);
-    return RIVER_BED_Y * bankFactor;
-  }
-  const dist = Math.hypot(x, z);
-  if (dist > WORLD_RADIUS - 6) {
-    const hill = Math.min(34, (dist - (WORLD_RADIUS - 6)) * 0.42);
-    return hill + Math.sin(x * 0.06) * Math.cos(z * 0.06) * 2.8;
-  }
-  return 0;
+export function isOnIslandBridge(x: number, z: number): boolean {
+  const grand = ISLAND_DEFS[8]; // isl_mahasagar_grand at (1020, 980)
+  if (!grand) return false;
+  const lx = x - grand.x;
+  const lz = z - grand.z;
+  return Math.abs(lx) <= 22 && Math.abs(lz - 78) <= 9.5;
 }
 
 /**
- * Effective walkable/drivable ground elevation including the 3 Narmada River bridges.
+ * Continuous terrain bed elevation covering:
+ * - Mainland Indrapur Pradesh Island State (r <= 524m) with Narmada River, Satpura Lake & Climbable 62m Vindhya Mountain Range
+ * - Smooth sandy coastlines & beaches surrounding all 4 sides of the mainland (r in 524..576m)
+ * - Continuous deep ocean floor (-12.5m) up to OCEAN_WORLD_LIMIT (1580m)
+ * - All 9 visitable, fully developed Islands across the 5 Ocean Regions (including 48m climbable Sahyadri Peak Island!)
+ */
+export function terrainBedHeightAt(x: number, z: number): number {
+  const distFromOrigin = Math.hypot(x, z);
+
+  // 1) MAINLAND ISLAND STATE + 4-SIDED COASTLINE & BEACHES
+  if (distFromOrigin < MAINLAND_COAST_END) {
+    // Coastline falloff factor (1.0 inland -> 0.0 at ocean dropoff)
+    let coastBlend = 1.0;
+    if (distFromOrigin > MAINLAND_COAST_START) {
+      const t = (distFromOrigin - MAINLAND_COAST_START) / (MAINLAND_COAST_END - MAINLAND_COAST_START);
+      // Smooth S-curve creating gentle sandy beach around y=0..-0.35 before dropping into ocean
+      coastBlend = 1 - t * t * (3 - 2 * t);
+    }
+
+    let baseH = 0;
+
+    // Narmada River channel running North-South through East Indrapur (flows out into North & South Oceans!)
+    if (x > RIVER_MIN_X && x < RIVER_MAX_X) {
+      const bankWidth = 6.5;
+      const distFromLeft = x - RIVER_MIN_X;
+      const distFromRight = RIVER_MAX_X - x;
+      const bankFactor = Math.min(1, Math.min(distFromLeft, distFromRight) / bankWidth);
+      baseH = RIVER_BED_Y * bankFactor;
+    } else {
+      // Satpura Lake basin in the southwest forest reserve
+      const lakeDist = Math.hypot(x - SATPURA_LAKE_CENTER.x, z - SATPURA_LAKE_CENTER.z);
+      if (lakeDist < SATPURA_LAKE_CENTER.radius) {
+        const t = Math.min(1, (SATPURA_LAKE_CENTER.radius - lakeDist) / 14);
+        baseH = -4.2 * t;
+      } else {
+        // Vindhya Climbable Mountain Range (62m Summit Peak + Vehicle-Accessible Observatory Road + Alpine Slopes)
+        const mtnDist = Math.hypot(x - VINDHYA_PEAK_CENTER.x, z - VINDHYA_PEAK_CENTER.z);
+        if (mtnDist < VINDHYA_PEAK_CENTER.radius) {
+          const norm = 1 - mtnDist / VINDHYA_PEAK_CENTER.radius;
+          const smoothPeak = norm * norm * (3 - 2 * norm);
+          let mtnH =
+            smoothPeak * VINDHYA_PEAK_HEIGHT +
+            Math.sin(x * 0.052) * Math.cos(z * 0.052) * 2.4 * norm * (1 - norm * 0.65);
+
+          // Flat scenic summit viewpoint plateau right at the 62m peak
+          if (mtnDist < 12) {
+            const pBlend = 1 - mtnDist / 12;
+            mtnH = lerpNum(mtnH, VINDHYA_PEAK_HEIGHT, pBlend * pBlend);
+          }
+
+          // Smooth flat Observatory plateau at (0, -378) so cars & players can park & admire the view
+          const obsDist = Math.hypot(x - 0, z - -378);
+          if (obsDist < 24) {
+            const oBlend = Math.min(1, Math.max(0, (24 - obsDist) / 8));
+            mtnH = lerpNum(mtnH, 14.5, oBlend);
+          }
+
+          // Gentle drivable mountain access road corridor from z = -305 up to Observatory (-378)
+          if (Math.abs(x) < 11 && z <= -305 && z >= -378) {
+            const roadT = Math.max(0, Math.min(1, (-305 - z) / 73));
+            const roadY = roadT * 14.5;
+            const sideBlend = Math.max(0, 1 - Math.abs(x) / 11);
+            mtnH = lerpNum(mtnH, roadY, sideBlend * 0.85);
+          }
+
+          baseH = mtnH;
+        }
+      }
+    }
+
+    if (coastBlend < 1.0) {
+      // Beach shelf -> shallow surf -> deep ocean floor
+      const oceanEdgeY = OCEAN_FLOOR_Y;
+      return lerpNum(oceanEdgeY, Math.max(baseH, 0.35), coastBlend);
+    }
+    return baseH;
+  }
+
+  // 2) CHECK ALL 9 VISITABLE ISLANDS ACROSS THE 5 OCEAN REGIONS
+  for (let i = 0; i < ISLAND_DEFS.length; i++) {
+    const isl = ISLAND_DEFS[i];
+    const dx = x - isl.x;
+    const dz = z - isl.z;
+    const d = Math.hypot(dx, dz);
+    const outerSpan = isl.radius + 28;
+    if (d < outerSpan) {
+      const innerFlat = isl.radius * 0.78;
+      let h = isl.maxElevation;
+      if (d > innerFlat) {
+        const t = Math.max(0, Math.min(1, (d - innerFlat) / (outerSpan - innerFlat)));
+        const smooth = 1 - t * t * (3 - 2 * t);
+        h = lerpNum(OCEAN_FLOOR_Y, isl.maxElevation, smooth);
+      }
+
+      // Climbable island mountain peaks (Region 4 Western Ocean: Sahyadri Peak Island 48m & Vanadev Forest 24m)
+      if (isl.hasMountainPeak && isl.peakHeight) {
+        const peakX = isl.x - isl.radius * 0.14;
+        const peakZ = isl.z - isl.radius * 0.24;
+        const peakR = isl.radius * 0.56;
+        const pd = Math.hypot(x - peakX, z - peakZ);
+        if (pd < peakR) {
+          const norm = 1 - pd / peakR;
+          const sp = norm * norm * (3 - 2 * norm);
+          const extra = sp * isl.peakHeight + Math.sin(x * 0.06) * Math.cos(z * 0.06) * 1.8 * norm;
+          h = Math.max(h, isl.maxElevation + extra);
+          if (pd < 9) {
+            h = lerpNum(h, isl.maxElevation + isl.peakHeight, (9 - pd) / 9);
+          }
+        }
+      }
+
+      // Mahasagar Grand Island southern harbour canal (spanned by Grand Island Bridge)
+      if (isl.hasBridge && Math.abs(dx) < 16 && dz > 45 && dz < isl.radius + 14) {
+        const bank = Math.min(1, (16 - Math.abs(dx)) / 5);
+        h = lerpNum(h, -4.8, bank);
+      }
+
+      return h;
+    }
+  }
+
+  // 3) DEEP OCEAN FLOOR (Continuous seabed with subtle reefs and underwater contours)
+  const undulation = Math.sin(x * 0.014) * Math.cos(z * 0.014) * 2.1 + Math.sin((x + z) * 0.008) * 1.1;
+  return OCEAN_FLOOR_Y + undulation;
+}
+
+/**
+ * Effective walkable/drivable ground elevation including the 5 Narmada River bridges and Island bridges.
  */
 export function groundHeightAt(x: number, z: number): number {
   if (isOnRiverBridge(x, z)) {
-    // Smooth slight arch across river bridges
     const mid = (RIVER_MIN_X + RIVER_MAX_X) * 0.5;
     const spanHalf = (RIVER_MAX_X - RIVER_MIN_X) * 0.5 + 4;
     const t = Math.max(0, 1 - Math.abs(x - mid) / spanHalf);
     return 0.25 + t * 0.55;
   }
+  if (isOnIslandBridge(x, z)) {
+    return 4.6;
+  }
   return terrainBedHeightAt(x, z);
 }
 
 /**
- * Water depth (> 0 means submerged in the Narmada River, 0 means on dry land or bridge deck).
+ * Water depth (> 0 means submerged in the Narmada River, Satpura Lake, or Surrounding Ocean; 0 means dry land or bridge deck).
  */
 export function getWaterDepthAt(x: number, z: number, actorY?: number): number {
   if (isOnRiverBridge(x, z) && (actorY === undefined || actorY >= -0.1)) {
     return 0;
   }
+  if (isOnIslandBridge(x, z) && (actorY === undefined || actorY >= 3.2)) {
+    return 0;
+  }
   const bedY = terrainBedHeightAt(x, z);
-  if (x > RIVER_MIN_X && x < RIVER_MAX_X && bedY < WATER_SURFACE_Y) {
+  if (bedY < WATER_SURFACE_Y) {
     return Math.max(0, WATER_SURFACE_Y - bedY);
   }
   return 0;
 }
 
 /**
- * Solid AABB building/wall collision resolution across the 2x expanded open world.
- * Note: River is now open and crossable via bridges or swimming — no artificial wall at x=91!
+ * Multi-wave realistic ocean wave height at (x, z, timeSec).
+ * Smoothly calms down inside inland rivers/lakes and rises into rolling ocean swells offshore.
+ */
+export function getOceanWaveHeight(x: number, z: number, timeSec: number): number {
+  const dist = Math.hypot(x, z);
+  const offshoreFactor = Math.max(0.18, Math.min(1.0, (dist - MAINLAND_COAST_START) / 140));
+  const swellA = Math.sin(x * 0.028 + timeSec * 1.35) * 0.32;
+  const swellB = Math.cos(z * 0.034 - timeSec * 1.05) * 0.24;
+  const chop = Math.sin((x + z) * 0.075 + timeSec * 2.4) * 0.11;
+  return (swellA + swellB + chop) * offshoreFactor;
+}
+
+export interface MountainSlopeInfo {
+  elevation: number;
+  slopeDeg: number;
+  gradX: number;
+  gradZ: number;
+  isClimbing: boolean;
+  speedMultiplier: number;
+}
+
+/**
+ * Evaluates terrain slope and mountain climbing mechanics at (x, z).
+ * Ensures players can ALWAYS climb rocky mountain slopes all the way to peaks with zero invisible walls.
+ */
+export function evaluateMountainSlope(x: number, z: number): MountainSlopeInfo {
+  const eps = 1.1;
+  const hCenter = groundHeightAt(x, z);
+  const hRight = groundHeightAt(x + eps, z);
+  const hLeft = groundHeightAt(x - eps, z);
+  const hFwd = groundHeightAt(x, z + eps);
+  const hBack = groundHeightAt(x, z - eps);
+  const gradX = (hRight - hLeft) / (eps * 2);
+  const gradZ = (hFwd - hBack) / (eps * 2);
+  const slopeMag = Math.hypot(gradX, gradZ);
+  const slopeDeg = (Math.atan(slopeMag) * 180) / Math.PI;
+  const isClimbing = hCenter >= 3.8 && slopeDeg >= 20;
+  const speedMultiplier = isClimbing
+    ? Math.max(0.52, 1.0 - (slopeDeg - 18) * 0.011)
+    : slopeDeg >= 12
+      ? 0.88
+      : 1.0;
+
+  return {
+    elevation: hCenter,
+    slopeDeg: Math.round(slopeDeg * 10) / 10,
+    gradX,
+    gradZ,
+    isClimbing,
+    speedMultiplier,
+  };
+}
+
+/**
+ * Identifies which of the 5 interconnected Ocean Regions (or Mainland) contains (x, z).
+ */
+export function getOceanRegionAt(x: number, z: number): { id: OceanRegionId; name: string } {
+  const dist = Math.hypot(x, z);
+  if (dist < MAINLAND_COAST_END) {
+    return { id: 'mainland', name: 'Indrapur Pradesh Mainland' };
+  }
+  // Region 5: Central Ocean Grand Archipelago (SE quadrant)
+  if (x > 460 && z > 460) {
+    return { id: 'central_ocean', name: 'Central Ocean' };
+  }
+  // Cardinal ocean quadrants
+  if (Math.abs(z) >= Math.abs(x)) {
+    return z < 0
+      ? { id: 'northern_ocean', name: 'Northern Ocean' }
+      : { id: 'southern_ocean', name: 'Southern Ocean' };
+  }
+  return x >= 0
+    ? { id: 'eastern_ocean', name: 'Eastern Ocean' }
+    : { id: 'western_ocean', name: 'Western Ocean' };
+}
+
+/**
+ * Returns the IslandDef if (x, z) is on or immediately bordering one of the 9 visitable ocean islands.
+ */
+export function getIslandAt(x: number, z: number, margin = 24): IslandDef | null {
+  for (let i = 0; i < ISLAND_DEFS.length; i++) {
+    const isl = ISLAND_DEFS[i];
+    if (Math.hypot(x - isl.x, z - isl.z) <= isl.radius + margin) {
+      return isl;
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds the nearest Mainland Harbour or Island Port within maxRange meters.
+ */
+export function getNearestPort(x: number, z: number, maxRange = 42): { port: PortDef; distance: number } | null {
+  let best: PortDef | null = null;
+  let bestD = maxRange;
+  for (let i = 0; i < PORT_DEFS.length; i++) {
+    const p = PORT_DEFS[i];
+    const d = Math.hypot(x - p.x, z - p.z);
+    if (d < bestD) {
+      bestD = d;
+      best = p;
+    }
+  }
+  return best ? { port: best, distance: bestD } : null;
+}
+
+export interface BoatPhysicsState {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  pitch: number;
+  roll: number;
+  speed: number;
+  groundedShore: boolean;
+}
+
+/**
+ * Realistic water & buoyancy simulation for all 8 boats and ships.
+ * Floats cleanly on dynamic ocean waves, tilts with wave pitch/roll, steers via rudder, and prevents sailing onto dry land.
+ */
+export function stepBoatPhysics(
+  state: BoatPhysicsState,
+  input: VehicleControlInput,
+  specs: VehicleSpecs,
+  timeSec: number,
+  dt: number,
+  hullDraft = 0.45
+): BoatPhysicsState {
+  const safeDt = Math.min(Math.max(dt, 0.001), 0.05);
+  let speed = state.speed;
+  const maxFwd = specs.maxSpeed * (input.boost ? 1.25 : 1.0);
+  const maxRev = -Math.min(10, specs.maxSpeed * 0.32);
+
+  if (input.throttle > 0) {
+    speed += specs.acceleration * input.throttle * safeDt;
+  } else if (input.brake > 0) {
+    if (speed > 1.2) {
+      speed -= specs.acceleration * 1.65 * input.brake * safeDt;
+    } else {
+      speed -= specs.acceleration * 0.72 * input.brake * safeDt;
+    }
+  } else {
+    // Hydrodynamic water drag brings vessel to a smooth glide stop
+    speed *= Math.exp(-1.15 * safeDt);
+    if (Math.abs(speed) < 0.08) speed = 0;
+  }
+
+  if (input.handbrake) {
+    speed *= Math.exp(-3.4 * safeDt);
+  }
+
+  speed = Math.max(maxRev, Math.min(maxFwd, speed));
+
+  // Rudder turn rate (boats can still pivot gently at low speed with thruster/rudder)
+  const steerFactor = Math.max(0.32, Math.min(1.0, Math.abs(speed) / 6.5));
+  const dirSign = speed >= -0.15 ? 1 : -1;
+  const yaw = state.yaw + input.steer * specs.handling * steerFactor * dirSign * safeDt;
+
+  const nextX = Math.max(
+    -(OCEAN_WORLD_LIMIT - 28),
+    Math.min(OCEAN_WORLD_LIMIT - 28, state.x + Math.sin(yaw) * speed * safeDt)
+  );
+  const nextZ = Math.max(
+    -(OCEAN_WORLD_LIMIT - 28),
+    Math.min(OCEAN_WORLD_LIMIT - 28, state.z + Math.cos(yaw) * speed * safeDt)
+  );
+
+  // Solid shoreline/beach grounding check — boats float in water and never drive up onto dry land!
+  const nextBed = terrainBedHeightAt(nextX, nextZ);
+  let outX = nextX;
+  let outZ = nextZ;
+  let groundedShore = false;
+  if (nextBed > WATER_SURFACE_Y - hullDraft) {
+    groundedShore = true;
+    // Allow backing out into deeper water if reversing or moving toward deeper bed
+    const currBed = terrainBedHeightAt(state.x, state.z);
+    if (nextBed < currBed) {
+      outX = nextX;
+      outZ = nextZ;
+    } else {
+      outX = state.x;
+      outZ = state.z;
+      speed *= -0.18;
+    }
+  }
+
+  // Dynamic buoyancy & wave pitch/roll
+  const waveCenter = getOceanWaveHeight(outX, outZ, timeSec);
+  const waveFront = getOceanWaveHeight(outX + Math.sin(yaw) * 2.8, outZ + Math.cos(yaw) * 2.8, timeSec);
+  const waveSide = getOceanWaveHeight(outX + Math.cos(yaw) * 2.2, outZ - Math.sin(yaw) * 2.2, timeSec);
+  const targetY = WATER_SURFACE_Y + waveCenter;
+  const y = state.y + (targetY - state.y) * Math.min(1, safeDt * 9);
+  const pitch = Math.max(-0.22, Math.min(0.22, (waveFront - waveCenter) * 0.16 + (speed / Math.max(12, specs.maxSpeed)) * 0.08));
+  const roll = Math.max(-0.24, Math.min(0.24, (waveSide - waveCenter) * 0.18 - input.steer * Math.min(1, Math.abs(speed) / 14) * 0.14));
+
+  return {
+    x: outX,
+    y,
+    z: outZ,
+    yaw,
+    pitch,
+    roll,
+    speed,
+    groundedShore,
+  };
+}
+
+export function isInsideRestrictedZone(x: number, z: number): boolean {
+  return (
+    x >= GARUDA_BASE_BOUNDS.minX &&
+    x <= GARUDA_BASE_BOUNDS.maxX &&
+    z >= GARUDA_BASE_BOUNDS.minZ &&
+    z <= GARUDA_BASE_BOUNDS.maxZ
+  );
+}
+
+/**
+ * Solid AABB building/wall collision resolution across the Mainland + 5 Ocean Regions.
  */
 export function resolveCollisionAABB(
   x: number,
   z: number,
   radius: number,
   colliders: ColliderAABB[],
-  worldLimit = WORLD_RADIUS - 10,
+  worldLimit = OCEAN_WORLD_LIMIT - 16,
   actorY = 0
 ): { x: number; z: number; collided: boolean; hitId?: string } {
   let outX = Math.max(-worldLimit, Math.min(worldLimit, x));
@@ -393,6 +751,293 @@ export function resolveCircleSeparation(
     z: obsZ + nz * (minDist + 0.02),
     collided: true,
   };
+}
+
+/**
+ * Solid 3D tree trunk circle-collision resolver for both players and vehicles.
+ * Guarantees neither players nor vehicles can ever pass through trees.
+ */
+export function resolveTreeCollisions(
+  x: number,
+  z: number,
+  actorRadius: number,
+  trees: readonly TreeCollider[],
+  actorY = 0
+): {
+  x: number;
+  z: number;
+  collided: boolean;
+  hitTreeId?: string;
+  hitTreeIndex: number;
+  normalX: number;
+  normalZ: number;
+} {
+  let outX = x;
+  let outZ = z;
+  let collided = false;
+  let hitTreeId: string | undefined;
+  let hitTreeIndex = -1;
+  let normalX = 0;
+  let normalZ = 0;
+
+  for (let i = 0; i < trees.length; i++) {
+    const t = trees[i];
+    if (actorY > t.height + 1.0) continue;
+    const dx = outX - t.x;
+    const dz = outZ - t.z;
+    const minDist = actorRadius + t.radius;
+    const distSq = dx * dx + dz * dz;
+    if (distSq < minDist * minDist) {
+      const dist = Math.sqrt(Math.max(distSq, 1e-6));
+      const nx = dist > 1e-4 ? dx / dist : 1;
+      const nz = dist > 1e-4 ? dz / dist : 0;
+      outX = t.x + nx * (minDist + 0.03);
+      outZ = t.z + nz * (minDist + 0.03);
+      collided = true;
+      hitTreeId = t.id;
+      hitTreeIndex = i;
+      normalX = nx;
+      normalZ = nz;
+    }
+  }
+
+  return { x: outX, z: outZ, collided, hitTreeId, hitTreeIndex, normalX, normalZ };
+}
+
+export interface FallDamageResult {
+  damage: number;
+  impairmentSec: number;
+  severity: 'none' | 'light' | 'heavy' | 'critical';
+}
+
+/**
+ * Realistic multi-floor / mountain / rooftop fall damage calculation.
+ */
+export function computeFallDamage(fallHeightMeters: number): FallDamageResult {
+  if (!Number.isFinite(fallHeightMeters) || fallHeightMeters < 4.5) {
+    return { damage: 0, impairmentSec: 0, severity: 'none' };
+  }
+  if (fallHeightMeters < 8.0) {
+    const damage = Math.round(10 + (fallHeightMeters - 4.5) * 4.5);
+    return { damage, impairmentSec: 1.1, severity: 'light' };
+  }
+  if (fallHeightMeters < 18.0) {
+    const damage = Math.round(26 + (fallHeightMeters - 8.0) * 5.2);
+    return { damage: Math.min(82, damage), impairmentSec: 2.2, severity: 'heavy' };
+  }
+  const damage = Math.min(100, Math.round(78 + (fallHeightMeters - 18.0) * 4.0));
+  return { damage, impairmentSec: 3.4, severity: 'critical' };
+}
+
+export interface VehicleNpcImpactResult {
+  hit: boolean;
+  knockVx: number;
+  knockVy: number;
+  knockVz: number;
+  knockoutSec: number;
+  wantedSeverity: 0 | 1 | 2;
+}
+
+/**
+ * Physics-based knockback and non-graphic knockout calculation when a moving vehicle hits an NPC.
+ */
+export function computeVehicleNpcImpact(
+  vehicleSpeed: number,
+  vehicleYaw: number,
+  vehicleX: number,
+  vehicleZ: number,
+  npcX: number,
+  npcZ: number,
+  combinedRadius: number
+): VehicleNpcImpactResult {
+  const dx = npcX - vehicleX;
+  const dz = npcZ - vehicleZ;
+  const dist = Math.hypot(dx, dz);
+  const absSpeed = Math.abs(vehicleSpeed);
+
+  if (dist > combinedRadius || absSpeed < 3.2) {
+    return { hit: false, knockVx: 0, knockVy: 0, knockVz: 0, knockoutSec: 0, wantedSeverity: 0 };
+  }
+
+  const nx = dist > 0.01 ? dx / dist : Math.sin(vehicleYaw);
+  const nz = dist > 0.01 ? dz / dist : Math.cos(vehicleYaw);
+  const fwdX = Math.sin(vehicleYaw) * Math.sign(vehicleSpeed || 1);
+  const fwdZ = Math.cos(vehicleYaw) * Math.sign(vehicleSpeed || 1);
+
+  const launchDirX = nx * 0.55 + fwdX * 0.85;
+  const launchDirZ = nz * 0.55 + fwdZ * 0.85;
+  const len = Math.hypot(launchDirX, launchDirZ) || 1;
+  const impulse = Math.min(18, 5.5 + absSpeed * 0.52);
+
+  return {
+    hit: true,
+    knockVx: (launchDirX / len) * impulse,
+    knockVy: Math.min(7.8, 3.2 + absSpeed * 0.16),
+    knockVz: (launchDirZ / len) * impulse,
+    knockoutSec: absSpeed > 14 ? 11 : 7.5,
+    wantedSeverity: absSpeed > 14 ? 2 : 1,
+  };
+}
+
+/**
+ * Multi-floor 3D interior walkable surface elevation solver.
+ * Floor 1 = y 0.0, Floor 2 = y 4.2, Rooftop = y 8.4.
+ * Staircase 1->2 sits at localX in [6.2..9.4], localZ in [-6.5..2.5].
+ * Staircase 2->3 sits at localX in [-9.4..-6.2], localZ in [-6.5..2.5].
+ * Jumping off the Rooftop south edge (localZ > 9.4) drops cleanly to ground level (y = 0) so fall physics trigger!
+ */
+export function getMultiFloorInteriorHeight(
+  localX: number,
+  localZ: number,
+  currentY: number
+): { floorY: number; floorNumber: 1 | 2 | 3; onRooftop: boolean; offLedge: boolean } {
+  // Off the exterior rooftop ledge (south/east/west drop zone outside the 20x18m building footprint)
+  if (Math.abs(localX) > 10.2 || localZ > 9.2 || localZ < -9.2) {
+    return { floorY: 0, floorNumber: 1, onRooftop: false, offLedge: true };
+  }
+
+  // Staircase 1 -> 2 (East stairwell: ascending as localZ goes from +2.5 toward -6.5)
+  if (localX >= 6.0 && localX <= 9.6 && localZ >= -6.8 && localZ <= 2.8 && currentY < 5.2) {
+    const t = Math.max(0, Math.min(1, (2.5 - localZ) / 9.0));
+    const stairY = t * 4.2;
+    return { floorY: stairY, floorNumber: stairY > 2.2 ? 2 : 1, onRooftop: false, offLedge: false };
+  }
+
+  // Staircase 2 -> 3 (West stairwell: ascending from Floor 2 (4.2) to Rooftop (8.4) as localZ goes from +2.5 toward -6.5)
+  if (localX >= -9.6 && localX <= -6.0 && localZ >= -6.8 && localZ <= 2.8 && currentY >= 3.0) {
+    const t = Math.max(0, Math.min(1, (2.5 - localZ) / 9.0));
+    const stairY = 4.2 + t * 4.2;
+    return { floorY: stairY, floorNumber: stairY > 6.8 ? 3 : 2, onRooftop: stairY >= 8.1, offLedge: false };
+  }
+
+  // Rooftop sky deck
+  if (currentY >= 7.2) {
+    return { floorY: 8.4, floorNumber: 3, onRooftop: true, offLedge: false };
+  }
+
+  // Floor 2 deck (with central atrium opening at |localX| < 2.2 && localZ in [-1.5..2.5] except walkways)
+  if (currentY >= 3.2) {
+    return { floorY: 4.2, floorNumber: 2, onRooftop: false, offLedge: false };
+  }
+
+  // Ground Floor
+  return { floorY: 0, floorNumber: 1, onRooftop: false, offLedge: false };
+}
+
+/**
+ * Spatial chunk streaming calculator for the 5x Indrapur Pradesh open world.
+ */
+export function getChunkKey(x: number, z: number, chunkSize = WORLD_CHUNK_SIZE): string {
+  const cx = Math.floor(x / chunkSize);
+  const cz = Math.floor(z / chunkSize);
+  return `${cx},${cz}`;
+}
+
+export function getActiveStreamChunks(
+  playerX: number,
+  playerZ: number,
+  chunkSize = WORLD_CHUNK_SIZE,
+  viewRadius = 320
+): string[] {
+  const pcx = Math.floor(playerX / chunkSize);
+  const pcz = Math.floor(playerZ / chunkSize);
+  const span = Math.max(1, Math.ceil(viewRadius / chunkSize));
+  const keys: string[] = [];
+  for (let dx = -span; dx <= span; dx++) {
+    for (let dz = -span; dz <= span; dz++) {
+      const cx = pcx + dx;
+      const cz = pcz + dz;
+      const centerX = (cx + 0.5) * chunkSize;
+      const centerZ = (cz + 0.5) * chunkSize;
+      if (Math.hypot(centerX - playerX, centerZ - playerZ) <= viewRadius + chunkSize * 0.72) {
+        keys.push(`${cx},${cz}`);
+      }
+    }
+  }
+  return keys;
+}
+
+export interface SpacecraftFlightState {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  yaw: number;
+  pitch: number;
+  fuel: number; // 0..100
+  energy: number; // 0..100
+}
+
+export interface SpacecraftFlightInput {
+  thrust: number; // -1..1
+  strafe: number; // -1..1
+  yawDelta: number; // -1..1
+  vertical: number; // -1..1
+  boost: boolean;
+}
+
+/**
+ * Zero-gravity 3D spacecraft flight physics with fuel & energy management.
+ */
+export function stepSpacecraftFlight(
+  state: SpacecraftFlightState,
+  input: SpacecraftFlightInput,
+  rawDt: number
+): SpacecraftFlightState {
+  const dt = Math.min(Math.max(rawDt, 0), 0.05);
+  let { x, y, z, vx, vy, vz, yaw, pitch, fuel, energy } = state;
+
+  yaw += input.yawDelta * 1.45 * dt;
+  const targetPitch = Math.max(-0.45, Math.min(0.45, input.vertical * 0.35));
+  pitch = lerpNum(pitch, targetPitch, Math.min(1, dt * 4));
+
+  const hasThrust = Math.abs(input.thrust) > 0.05 || Math.abs(input.vertical) > 0.05 || Math.abs(input.strafe) > 0.05;
+  const canBurn = fuel > 0.2;
+  const accel = (input.boost && energy > 5 ? 42 : 22) * (canBurn ? 1 : 0.25);
+
+  if (hasThrust) {
+    const fwdX = Math.sin(yaw);
+    const fwdZ = Math.cos(yaw);
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+
+    vx += (fwdX * input.thrust + rightX * input.strafe) * accel * dt;
+    vz += (fwdZ * input.thrust + rightZ * input.strafe) * accel * dt;
+    vy += input.vertical * accel * 0.85 * dt;
+
+    if (canBurn) {
+      fuel = Math.max(0, fuel - (input.boost ? 2.4 : 0.9) * dt);
+    }
+    if (input.boost) {
+      energy = Math.max(0, energy - 6.5 * dt);
+    }
+  } else {
+    // Solar array passive energy recharge in orbit
+    energy = Math.min(100, energy + 3.2 * dt);
+  }
+
+  // Gentle zero-G inertial dampener so ship stays controllable on mobile touchscreens
+  const damp = Math.pow(0.55, dt);
+  vx *= damp;
+  vy *= damp;
+  vz *= damp;
+
+  const maxSpd = input.boost ? 56 : 34;
+  const spd = Math.hypot(vx, vy, vz);
+  if (spd > maxSpd) {
+    const s = maxSpd / spd;
+    vx *= s;
+    vy *= s;
+    vz *= s;
+  }
+
+  x += vx * dt;
+  y += vy * dt;
+  z += vz * dt;
+
+  return { x, y, z, vx, vy, vz, yaw, pitch, fuel, energy };
 }
 
 /**
@@ -664,20 +1309,40 @@ export function applyBankTransaction(
   }
 }
 
+export function getWantedTierLabel(stars: number): string {
+  const s = Math.max(0, Math.min(6, Math.round(stars)));
+  switch (s) {
+    case 1:
+      return '1★ Local Investigation';
+    case 2:
+      return '2★ Police Pursuit';
+    case 3:
+      return '3★ Tactical Response';
+    case 4:
+      return '4★ Special Units + Chopper';
+    case 5:
+      return '5★ Citywide Emergency';
+    case 6:
+      return '6★ Maximum Gov Response';
+    default:
+      return 'Clear';
+  }
+}
+
 export function evaluateWantedLevel(
   currentStars: number,
   cooldownSec: number,
-  offenseSeverity: 0 | 1 | 2,
+  offenseSeverity: 0 | 1 | 2 | 3 | 4 | 5 | 6,
   inPoliceSight: boolean,
   dt: number
 ): { stars: number; cooldownSec: number; policeState: 'none' | 'chasing' | 'searching' } {
-  let stars = Math.max(0, Math.min(3, currentStars));
+  let stars = Math.max(0, Math.min(6, currentStars));
   let cd = Math.max(0, cooldownSec);
 
   if (offenseSeverity > 0) {
-    stars = Math.min(3, Math.max(stars, offenseSeverity) + (stars >= offenseSeverity ? 1 : 0));
-    cd = 18 + stars * 8;
-    return { stars: Math.min(3, stars), cooldownSec: cd, policeState: 'chasing' };
+    stars = Math.min(6, Math.max(stars, offenseSeverity) + (stars >= offenseSeverity ? 1 : 0));
+    cd = 16 + stars * 6;
+    return { stars: Math.min(6, stars), cooldownSec: cd, policeState: 'chasing' };
   }
 
   if (stars > 0) {
@@ -697,6 +1362,173 @@ export function evaluateWantedLevel(
   return { stars: 0, cooldownSec: 0, policeState: 'none' };
 }
 
+export interface DamageResolution {
+  health: number;
+  armor: number;
+  helmetDurability: number;
+  healthLost: number;
+  armorLost: number;
+  knockedOut: boolean;
+  evaded: boolean;
+}
+
+export function applyArmorAndDamage(
+  health: number,
+  armor: number,
+  helmetDurability: number,
+  incomingDamage: number,
+  isBlocking: boolean,
+  isDodging: boolean,
+  protectionLevel = 1
+): DamageResolution {
+  if (incomingDamage <= 0 || isDodging) {
+    return {
+      health,
+      armor,
+      helmetDurability,
+      healthLost: 0,
+      armorLost: 0,
+      knockedOut: health <= 0,
+      evaded: isDodging && incomingDamage > 0,
+    };
+  }
+
+  let dmg = incomingDamage;
+  if (isBlocking) dmg *= 0.35;
+
+  let nextHelmet = Math.max(0, helmetDurability);
+  if (nextHelmet > 0) {
+    const helmetAbsorb = Math.min(nextHelmet, dmg * 0.25);
+    nextHelmet = Math.max(0, nextHelmet - helmetAbsorb);
+    dmg -= helmetAbsorb;
+  }
+
+  const eff = Math.min(0.82, 0.58 + (Math.max(1, protectionLevel) - 1) * 0.1);
+  let nextArmor = Math.max(0, armor);
+  let armorLost = 0;
+  if (nextArmor > 0) {
+    const absorbed = Math.min(nextArmor, dmg * eff);
+    armorLost = absorbed;
+    nextArmor = Math.max(0, nextArmor - absorbed);
+    dmg -= absorbed;
+  }
+
+  const nextHealth = Math.max(0, health - dmg);
+  return {
+    health: nextHealth,
+    armor: nextArmor,
+    helmetDurability: nextHelmet,
+    healthLost: Math.max(0, health - nextHealth),
+    armorLost,
+    knockedOut: nextHealth <= 0,
+    evaded: false,
+  };
+}
+
+export function stepHealthRegeneration(
+  health: number,
+  outOfCombatSec: number,
+  protectionLevel: number,
+  dt: number
+): number {
+  if (health <= 0 || health >= 100 || outOfCombatSec < 4.5) return health;
+  const rate = 2.4 + (Math.max(1, protectionLevel) - 1) * 1.4;
+  return Math.min(100, health + rate * Math.max(0, dt));
+}
+
+export function computeBailCost(
+  wantedStars: number,
+  playerIsMayor: boolean,
+  commissionerOpinion: number
+): number {
+  const base = Math.max(1, wantedStars) * 350;
+  let mult = 1.0;
+  if (playerIsMayor) mult *= 0.45;
+  else if (commissionerOpinion >= 70) mult *= 0.7;
+  return Math.max(150, Math.round(base * mult));
+}
+
+export function computeTerritoryTribute(
+  territories: DistrictTerritoryState[],
+  taxDiscountActive: boolean
+): number {
+  const base = territories
+    .filter((t) => t.owner === 'player')
+    .reduce((sum, t) => sum + t.hourlyIncome + t.securityLevel * 120 + (t.hasHq ? 250 : 0), 0);
+  return Math.round(base * (taxDiscountActive ? 1.25 : 1.0));
+}
+
+export function computeElectionOutcome(
+  politicalInfluence: number,
+  publicReputation: number,
+  councilSeats: number,
+  campaignSpend: number
+): { won: boolean; voteShare: number; seatsGained: number } {
+  const spendBonus = Math.min(22, Math.floor(campaignSpend / 450) * 3);
+  const score =
+    politicalInfluence * 0.45 +
+    publicReputation * 0.35 +
+    councilSeats * 2.5 +
+    spendBonus;
+  const voteShare = Math.max(12, Math.min(89, Math.round(score)));
+  const won = voteShare >= 51;
+  const seatsGained = won ? Math.max(2, Math.min(4, Math.floor(voteShare / 20))) : 1;
+  return { won, voteShare, seatsGained };
+}
+
+/**
+ * Pulls third-person camera smoothly forward when a building collider sits between player & desired camera.
+ */
+export function resolveCameraCollision(
+  targetX: number,
+  targetY: number,
+  targetZ: number,
+  desiredX: number,
+  desiredY: number,
+  desiredZ: number,
+  colliders: ColliderAABB[]
+): { x: number; y: number; z: number; clipped: boolean } {
+  const steps = 10;
+  const margin = 0.65;
+  let safeT = 1.0;
+  let clipped = false;
+
+  for (let i = 1; i <= steps; i++) {
+    const t = i / steps;
+    const px = targetX + (desiredX - targetX) * t;
+    const py = targetY + (desiredY - targetY) * t;
+    const pz = targetZ + (desiredZ - targetZ) * t;
+
+    let hit = false;
+    for (let c = 0; c < colliders.length; c++) {
+      const b = colliders[c];
+      const maxH = b.height ?? 28;
+      if (py > maxH + 0.5) continue;
+      if (
+        px > b.minX - margin &&
+        px < b.maxX + margin &&
+        pz > b.minZ - margin &&
+        pz < b.maxZ + margin
+      ) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) {
+      safeT = Math.max(0.24, (i - 1) / steps);
+      clipped = true;
+      break;
+    }
+  }
+
+  return {
+    x: targetX + (desiredX - targetX) * safeT,
+    y: targetY + (desiredY - targetY) * safeT,
+    z: targetZ + (desiredZ - targetZ) * safeT,
+    clipped,
+  };
+}
+
 export function getRelationshipTier(affinity: number, romanceUnlocked: boolean): CompanionState['relationship'] {
   if (romanceUnlocked && affinity >= 80) return 'Partner';
   if (affinity >= 65) return 'Close Friend';
@@ -705,6 +1537,35 @@ export function getRelationshipTier(affinity: number, romanceUnlocked: boolean):
 }
 
 export function getDistrictAt(x: number, z: number): string {
+  // Check Ocean Islands & 5 Ocean Regions first when outside mainland
+  const isl = getIslandAt(x, z, 28);
+  if (isl) return `${isl.name} (${isl.regionName})`;
+
+  const dist = Math.hypot(x, z);
+  if (dist >= MAINLAND_COAST_END) {
+    const reg = getOceanRegionAt(x, z);
+    return reg.name;
+  }
+  if (dist >= MAINLAND_COAST_START) {
+    const nearPort = getNearestPort(x, z, 75);
+    if (nearPort) return nearPort.port.name;
+    return 'Indrapur Coastline & Beaches';
+  }
+
+  // 5x Expanded State Outer Regions
+  if (isInsideRestrictedZone(x, z)) return 'Garuda Restricted Base';
+  if (x > 290 && z > 120) return 'ISRA Vikram Spaceport';
+  if (x > 250 && z < -200) return 'Sanchi Hill Town';
+  if (x < -250 && z < -150) return 'Ujjainpur Town';
+  if (x < -275 && z > 175) return 'Riverbend Village';
+  if (Math.hypot(x - SATPURA_LAKE_CENTER.x, z - SATPURA_LAKE_CENTER.z) < SATPURA_LAKE_CENTER.radius + 45) {
+    return 'Satpura Forest & Lake';
+  }
+  if (Math.hypot(x - VINDHYA_PEAK_CENTER.x, z - VINDHYA_PEAK_CENTER.z) < 28) {
+    return 'Vindhya Summit Peak (62m)';
+  }
+  if (z < -280) return 'Vindhya Mountain Range';
+
   // East bank across the Narmada River
   if (x >= RIVER_MIN_X && x <= RIVER_MAX_X) return 'Narmada River';
   if (x > RIVER_MAX_X && z < -15) return 'Indrapur Int. Airport';
@@ -746,16 +1607,26 @@ export function deserializeSaveData(raw: string | null): PersistentSaveData {
     if (!parsed || typeof parsed !== 'object' || typeof parsed.cash !== 'number') {
       return fallback;
     }
+    const fallbackWorldSim = fallback.worldSim!;
+    const parsedWorldSim = parsed.worldSim;
     return {
       ...fallback,
       ...parsed,
-      version: 2,
+      version: 6,
       cash: Number.isFinite(parsed.cash) ? Math.max(0, Math.round(parsed.cash)) : fallback.cash,
       bankBalance: Number.isFinite(parsed.bankBalance ?? NaN)
         ? Math.max(0, Math.round(parsed.bankBalance!))
         : fallback.bankBalance,
       health: Number.isFinite(parsed.health ?? NaN) ? Math.max(10, Math.min(100, parsed.health!)) : 100,
+      armor: Number.isFinite(parsed.armor ?? NaN) ? Math.max(0, Math.min(100, parsed.armor!)) : fallback.armor,
+      helmetDurability: Number.isFinite(parsed.helmetDurability ?? NaN)
+        ? Math.max(0, Math.min(100, parsed.helmetDurability!))
+        : fallback.helmetDurability,
+      protectionLevel: Number.isFinite(parsed.protectionLevel ?? NaN)
+        ? Math.max(1, Math.min(3, Math.floor(parsed.protectionLevel!)))
+        : fallback.protectionLevel,
       energy: Number.isFinite(parsed.energy ?? NaN) ? Math.max(10, Math.min(100, parsed.energy!)) : 100,
+      stamina: Number.isFinite(parsed.stamina ?? NaN) ? Math.max(10, Math.min(100, parsed.stamina!)) : 100,
       hour: Number.isFinite(parsed.hour ?? NaN) ? ((parsed.hour! % 24) + 24) % 24 : fallback.hour,
       day: Number.isFinite(parsed.day ?? NaN) ? Math.max(1, Math.floor(parsed.day!)) : 1,
       pedestrianDensity:
@@ -767,6 +1638,8 @@ export function deserializeSaveData(raw: string | null): PersistentSaveData {
       completedMissions: Number.isFinite(parsed.completedMissions ?? NaN)
         ? Math.max(0, Math.floor(parsed.completedMissions!))
         : 0,
+      completedMissionIds: Array.isArray(parsed.completedMissionIds) ? parsed.completedMissionIds : [],
+      missionHistory: Array.isArray(parsed.missionHistory) ? parsed.missionHistory : [],
       npcFriends: Array.isArray(parsed.npcFriends) ? parsed.npcFriends : [],
       appearance: {
         ...fallback.appearance,
@@ -789,6 +1662,53 @@ export function deserializeSaveData(raw: string | null): PersistentSaveData {
       ownedBusinesses: Array.isArray(parsed.ownedBusinesses)
         ? parsed.ownedBusinesses
         : fallback.ownedBusinesses,
+      equippedWeapon: parsed.equippedWeapon || fallback.equippedWeapon,
+      weapons:
+        Array.isArray(parsed.weapons) && parsed.weapons.length > 0
+          ? parsed.weapons
+          : fallback.weapons,
+      narmadaUnlocked: Boolean(parsed.narmadaUnlocked),
+      spacecraftUnlocked: Boolean(parsed.spacecraftUnlocked),
+      completedSpaceMissions: Array.isArray(parsed.completedSpaceMissions) ? parsed.completedSpaceMissions : [],
+      organizationName:
+        typeof parsed.organizationName === 'string' && parsed.organizationName.trim().length > 0
+          ? parsed.organizationName
+          : fallback.organizationName,
+      orgMembers: Array.isArray(parsed.orgMembers) ? parsed.orgMembers : fallback.orgMembers,
+      territories:
+        Array.isArray(parsed.territories) && parsed.territories.length > 0
+          ? parsed.territories
+          : fallback.territories,
+      politics: {
+        ...fallback.politics,
+        ...(parsed.politics || {}),
+      },
+      destruction: {
+        ...fallback.destruction,
+        ...(parsed.destruction || {}),
+      },
+      worldSim: parsedWorldSim
+        ? {
+            ...fallbackWorldSim,
+            ...parsedWorldSim,
+            budgetAllocation: {
+              ...fallbackWorldSim.budgetAllocation,
+              ...(parsedWorldSim.budgetAllocation || {}),
+            },
+            businesses:
+              Array.isArray(parsedWorldSim.businesses) && parsedWorldSim.businesses.length > 0
+                ? parsedWorldSim.businesses
+                : fallbackWorldSim.businesses,
+            constructionProjects:
+              Array.isArray(parsedWorldSim.constructionProjects) && parsedWorldSim.constructionProjects.length > 0
+                ? parsedWorldSim.constructionProjects
+                : fallbackWorldSim.constructionProjects,
+            districtsCampaigned: Array.isArray(parsedWorldSim.districtsCampaigned)
+              ? parsedWorldSim.districtsCampaigned
+              : [],
+            activePolicies: Array.isArray(parsedWorldSim.activePolicies) ? parsedWorldSim.activePolicies : [],
+          }
+        : fallbackWorldSim,
     };
   } catch {
     return fallback;

@@ -9,6 +9,10 @@ export interface ProceduralTextureSet {
   plazaTileMap: THREE.CanvasTexture;
   waterMap: THREE.CanvasTexture;
   contactShadowMap: THREE.CanvasTexture;
+  glassFacadeMap: THREE.CanvasTexture;
+  brickFacadeMap: THREE.CanvasTexture;
+  fabricBump: THREE.CanvasTexture;
+  concreteBump: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -34,15 +38,12 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     roadCtx.fillStyle = `rgb(${shade},${shade + 1},${shade + 3})`;
     roadCtx.fillRect(x, y, 2, 2);
   }
-  // Dusty terracotta shoulder edges
   roadCtx.fillStyle = 'rgba(182, 134, 92, 0.42)';
   roadCtx.fillRect(0, 0, 14, 256);
   roadCtx.fillRect(242, 0, 14, 256);
-  // Crisp white edge lines
   roadCtx.fillStyle = '#e7e2d5';
   roadCtx.fillRect(18, 0, 5, 256);
   roadCtx.fillRect(233, 0, 5, 256);
-  // Center dashed yellow-white divider
   roadCtx.fillStyle = '#f1c24b';
   for (let y = 12; y < 256; y += 64) {
     roadCtx.fillRect(124, y, 8, 36);
@@ -53,7 +54,6 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   asphaltMap.wrapT = THREE.RepeatWrapping;
   asphaltMap.anisotropy = aniso;
 
-  // Asphalt bump
   const [roadBC, roadBCtx] = makeCanvas(128, 128);
   roadBCtx.fillStyle = '#808080';
   roadBCtx.fillRect(0, 0, 128, 128);
@@ -191,6 +191,93 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
   shCtx.fillRect(0, 0, 128, 128);
   const contactShadowMap = new THREE.CanvasTexture(shC);
 
+  // 7. High-Rise Glass Curtain-Wall Facade Map (mullions + subtle interior depth bands)
+  const [glassC, glassCtx] = makeCanvas(256, 256);
+  glassCtx.fillStyle = '#1e293b';
+  glassCtx.fillRect(0, 0, 256, 256);
+  for (let r = 0; r < 8; r++) {
+    const y = r * 32;
+    glassCtx.fillStyle = '#334155';
+    glassCtx.fillRect(0, y, 256, 5);
+    for (let c = 0; c < 8; c++) {
+      const x = c * 32;
+      const gGrad = glassCtx.createLinearGradient(x, y + 5, x, y + 30);
+      const lit = (r * 7 + c * 11) % 5 === 0;
+      gGrad.addColorStop(0, lit ? '#93c5fd' : '#475569');
+      gGrad.addColorStop(0.55, lit ? '#bae6fd' : '#334155');
+      gGrad.addColorStop(1, '#1e293b');
+      glassCtx.fillStyle = gGrad;
+      glassCtx.fillRect(x + 2, y + 6, 28, 24);
+    }
+  }
+  const glassFacadeMap = new THREE.CanvasTexture(glassC);
+  glassFacadeMap.colorSpace = THREE.SRGBColorSpace;
+  glassFacadeMap.wrapS = THREE.RepeatWrapping;
+  glassFacadeMap.wrapT = THREE.RepeatWrapping;
+  glassFacadeMap.repeat.set(2, 4);
+  glassFacadeMap.anisotropy = aniso;
+
+  // 8. Architectural Brick & Plaster Facade Map
+  const [brickC, brickCtx] = makeCanvas(256, 256);
+  brickCtx.fillStyle = '#d6c4b0';
+  brickCtx.fillRect(0, 0, 256, 256);
+  for (let r = 0; r < 16; r++) {
+    const off = (r % 2) * 16;
+    for (let c = -1; c < 9; c++) {
+      const shade = ((r * 13 + c * 7) % 16) - 8;
+      brickCtx.fillStyle = `rgb(${214 + shade}, ${196 + shade}, ${178 + shade})`;
+      brickCtx.fillRect(c * 32 + off + 1, r * 16 + 1, 30, 14);
+    }
+  }
+  const brickFacadeMap = new THREE.CanvasTexture(brickC);
+  brickFacadeMap.colorSpace = THREE.SRGBColorSpace;
+  brickFacadeMap.wrapS = THREE.RepeatWrapping;
+  brickFacadeMap.wrapT = THREE.RepeatWrapping;
+  brickFacadeMap.repeat.set(2, 2);
+  brickFacadeMap.anisotropy = aniso;
+
+  // 9. Woven Clothing Fabric Micro-Bump Texture
+  const [fabC, fabCtx] = makeCanvas(128, 128);
+  fabCtx.fillStyle = '#808080';
+  fabCtx.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < 128; y += 4) {
+    for (let x = 0; x < 128; x += 4) {
+      const weave = ((x + y) / 4) % 2 === 0 ? 156 : 104;
+      fabCtx.fillStyle = `rgb(${weave},${weave},${weave})`;
+      fabCtx.fillRect(x, y, 2, 2);
+    }
+  }
+  const fabricBump = new THREE.CanvasTexture(fabC);
+  fabricBump.wrapS = THREE.RepeatWrapping;
+  fabricBump.wrapT = THREE.RepeatWrapping;
+  fabricBump.repeat.set(4, 4);
+
+  // 10. Architectural Concrete Panel Bump Texture
+  const [concC, concCtx] = makeCanvas(128, 128);
+  concCtx.fillStyle = '#909090';
+  concCtx.fillRect(0, 0, 128, 128);
+  concCtx.strokeStyle = '#525252';
+  concCtx.lineWidth = 2;
+  for (let i = 0; i <= 128; i += 32) {
+    concCtx.beginPath();
+    concCtx.moveTo(i, 0);
+    concCtx.lineTo(i, 128);
+    concCtx.stroke();
+    concCtx.beginPath();
+    concCtx.moveTo(0, i);
+    concCtx.lineTo(128, i);
+    concCtx.stroke();
+  }
+  for (let i = 0; i < 600; i++) {
+    const v = 122 + ((i * 23) % 34);
+    concCtx.fillStyle = `rgb(${v},${v},${v})`;
+    concCtx.fillRect((i * 31) % 128, (i * 59) % 128, 2, 2);
+  }
+  const concreteBump = new THREE.CanvasTexture(concC);
+  concreteBump.wrapS = THREE.RepeatWrapping;
+  concreteBump.wrapT = THREE.RepeatWrapping;
+  concreteBump.repeat.set(3, 3);
+
   return {
     asphaltMap,
     asphaltBump,
@@ -200,6 +287,10 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
     plazaTileMap,
     waterMap,
     contactShadowMap,
+    glassFacadeMap,
+    brickFacadeMap,
+    fabricBump,
+    concreteBump,
     dispose: () => {
       asphaltMap.dispose();
       asphaltBump.dispose();
@@ -209,6 +300,10 @@ export function createProceduralTextures(maxAnisotropy: number): ProceduralTextu
       plazaTileMap.dispose();
       waterMap.dispose();
       contactShadowMap.dispose();
+      glassFacadeMap.dispose();
+      brickFacadeMap.dispose();
+      fabricBump.dispose();
+      concreteBump.dispose();
     },
   };
 }

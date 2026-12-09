@@ -1,27 +1,70 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyArmorAndDamage,
   applyBankTransaction,
   computeAvoidanceVelocity,
+  computeBailCost,
+  computeElectionOutcome,
+  computeFallDamage,
   computeJobReward,
+  computeTerritoryTribute,
+  computeVehicleNpcImpact,
   deserializeSaveData,
+  evaluateMountainSlope,
   evaluateWantedLevel,
   formatClock,
+  getActiveStreamChunks,
   getDistrictAt,
+  getIslandAt,
+  getMultiFloorInteriorHeight,
+  getNearestPort,
+  getOceanRegionAt,
+  getOceanWaveHeight,
   getRelationshipTier,
   getSunAndSkyState,
+  getWantedTierLabel,
   getWaterDepthAt,
   groundHeightAt,
+  isInsideRestrictedZone,
   isOnRiverBridge,
+  resolveCameraCollision,
   resolveCircleSeparation,
   resolveCollisionAABB,
+  resolveTreeCollisions,
   resolveVehicleVehicleCollision,
   serializeSaveData,
   stepAircraftPhysics,
+  stepBoatPhysics,
+  stepHealthRegeneration,
+  stepSpacecraftFlight,
   stepVehiclePhysics,
   stepVehicleWaterState,
 } from './worldLogic';
-import { createInitialSaveData, WORLD_RADIUS } from './worldData';
+import {
+  createInitialSaveData,
+  INITIAL_TERRITORIES,
+  ISLAND_DEFS,
+  OCEAN_REGIONS,
+  OCEAN_WORLD_LIMIT,
+  PORT_DEFS,
+  SHIPPING_ROUTES,
+  VINDHYA_PEAK_HEIGHT,
+  WATER_SURFACE_Y,
+  WORLD_RADIUS,
+} from './worldData';
+import {
+  blendRigScalar,
+  computeBusinessEmpireSummary,
+  computeFootSlopeIK,
+  createInitialDynamicWorldState,
+  evaluateNpcSchedule,
+  getSeasonAtmosphere,
+  getSeasonForDay,
+  NpcScheduleProfile,
+  solveTwoBoneIK,
+  stepDynamicWorldHour,
+} from './worldSim';
 
 test('formatClock formats 24h hours cleanly across wrap-around', () => {
   assert.equal(formatClock(9.5), '09:30');
@@ -215,5 +258,292 @@ test('applyBankTransaction, police search/decay, companion tiers, and backward-c
   save.cash = 9876;
   const restored = deserializeSaveData(serializeSaveData(save));
   assert.equal(restored.cash, 9876);
+  assert.equal(restored.version, 6);
+  assert.ok(restored.weapons.length >= 4);
+  assert.ok(Array.isArray(restored.completedMissionIds));
+  assert.ok(Array.isArray(restored.missionHistory));
+  assert.equal(restored.worldSim.businesses.length, 8);
+  assert.equal(restored.worldSim.constructionProjects.length, 5);
   assert.equal(deserializeSaveData('invalid-json').cash, createInitialSaveData().cash);
 });
+
+test('applyArmorAndDamage and stepHealthRegeneration enforce dodge, block, helmet, armor, and passive regen', () => {
+  const dodged = applyArmorAndDamage(100, 50, 50, 40, false, true, 1);
+  assert.equal(dodged.evaded, true);
+  assert.equal(dodged.health, 100);
+  assert.equal(dodged.armor, 50);
+
+  const blocked = applyArmorAndDamage(100, 50, 50, 40, true, false, 1);
+  const unblocked = applyArmorAndDamage(100, 50, 50, 40, false, false, 1);
+  assert.ok(blocked.healthLost < unblocked.healthLost, 'Blocking mitigates damage significantly');
+  assert.ok(unblocked.armor < 50 && unblocked.helmetDurability < 50, 'Armor & helmet absorb impact');
+
+  const ko = applyArmorAndDamage(10, 0, 0, 35, false, false, 1);
+  assert.equal(ko.knockedOut, true);
+  assert.equal(ko.health, 0);
+
+  assert.equal(stepHealthRegeneration(60, 2.0, 1, 1.0), 60, 'No regen while recently in combat');
+  assert.ok(stepHealthRegeneration(60, 6.0, 2, 1.0) > 63, 'Passive health regen activates out of combat');
+});
+
+test('6-star wanted levels, bail calculation, territory tribute, and elections behave accurately', () => {
+  const w6 = evaluateWantedLevel(5, 10, 6, true, 0.05);
+  assert.equal(w6.stars, 6);
+  assert.equal(getWantedTierLabel(6), '6★ Maximum Gov Response');
+
+  const normalBail = computeBailCost(4, false, 50);
+  const mayorBail = computeBailCost(4, true, 50);
+  assert.ok(mayorBail < normalBail, 'Mayor status lowers bail cost');
+
+  const baseTribute = computeTerritoryTribute(INITIAL_TERRITORIES, false);
+  const bonusTribute = computeTerritoryTribute(INITIAL_TERRITORIES, true);
+  assert.ok(baseTribute > 0 && bonusTribute > baseTribute);
+
+  const win = computeElectionOutcome(75, 70, 6, 1500);
+  assert.equal(win.won, true);
+  assert.ok(win.voteShare >= 51);
+});
+
+test('resolveCameraCollision pulls third-person camera forward in front of skyscrapers', () => {
+  const wall = [{ id: 'tower', minX: -5, maxX: 5, minZ: 5, maxZ: 15, height: 40 }];
+  const res = resolveCameraCollision(0, 2, 0, 0, 3, 12, wall);
+  assert.equal(res.clipped, true);
+  assert.ok(res.z < 6, 'Camera pulled in front of building wall');
+
+  const clear = resolveCameraCollision(0, 2, 0, 0, 3, -8, wall);
+  assert.equal(clear.clipped, false);
+  assert.equal(clear.z, -8);
+});
+
+test('resolveTreeCollisions blocks both player and vehicles from passing through trees', () => {
+  const trees = [
+    { id: 'tree_1', x: 10, z: 10, radius: 0.85, height: 8, chunkKey: '0,0' },
+  ];
+  const playerHit = resolveTreeCollisions(10.5, 10, 0.55, trees, 0);
+  assert.equal(playerHit.collided, true);
+  assert.equal(playerHit.hitTreeId, 'tree_1');
+  assert.ok(Math.hypot(playerHit.x - 10, playerHit.z - 10) >= 1.4, 'Player pushed outside trunk radius');
+
+  const carHit = resolveTreeCollisions(11.2, 10, 1.9, trees, 0);
+  assert.equal(carHit.collided, true);
+  assert.ok(Math.hypot(carHit.x - 10, carHit.z - 10) >= 2.75, 'Vehicle pushed outside trunk radius');
+
+  const highAircraft = resolveTreeCollisions(10, 10, 2.0, trees, 16);
+  assert.equal(highAircraft.collided, false, 'Aircraft flying above canopy clears tree');
+});
+
+test('computeFallDamage scales accurately across safe, light, heavy, and critical fall heights', () => {
+  const safe = computeFallDamage(2.5);
+  assert.equal(safe.damage, 0);
+  assert.equal(safe.severity, 'none');
+
+  const roofFall = computeFallDamage(8.4);
+  assert.ok(roofFall.damage >= 26 && roofFall.damage <= 40, 'Rooftop 8.4m drop deals meaningful fall damage');
+  assert.equal(roofFall.severity, 'heavy');
+  assert.ok(roofFall.impairmentSec >= 2.0);
+
+  const skyFall = computeFallDamage(28);
+  assert.equal(skyFall.damage, 100);
+  assert.equal(skyFall.severity, 'critical');
+});
+
+test('computeVehicleNpcImpact launches NPC with knockback, knockout timer, and police alert', () => {
+  const slowTouch = computeVehicleNpcImpact(1.2, 0, 0, 0, 0, 1.5, 2.2);
+  assert.equal(slowTouch.hit, false, 'Very slow vehicle touch does not launch NPC');
+
+  const fastHit = computeVehicleNpcImpact(18, 0, 0, 0, 0.2, 1.6, 2.4);
+  assert.equal(fastHit.hit, true);
+  assert.ok(fastHit.knockVz > 8, 'NPC launched forward along vehicle heading');
+  assert.ok(fastHit.knockVy >= 4, 'NPC lifted slightly upward into tumble');
+  assert.ok(fastHit.knockoutSec >= 10);
+  assert.equal(fastHit.wantedSeverity, 2);
+});
+
+test('getMultiFloorInteriorHeight handles Floor 1, Stairs, Floor 2, Rooftop, and Roof Jump Ledge', () => {
+  assert.equal(getMultiFloorInteriorHeight(0, 0, 0).floorNumber, 1);
+  const midStair1 = getMultiFloorInteriorHeight(7.5, -2.0, 1.5);
+  assert.ok(midStair1.floorY > 1.8 && midStair1.floorY < 2.6, 'Staircase 1->2 ramps smoothly');
+
+  const floor2 = getMultiFloorInteriorHeight(0, 0, 4.2);
+  assert.equal(floor2.floorNumber, 2);
+  assert.equal(floor2.floorY, 4.2);
+
+  const rooftop = getMultiFloorInteriorHeight(0, 0, 8.4);
+  assert.equal(rooftop.floorNumber, 3);
+  assert.equal(rooftop.onRooftop, true);
+  assert.equal(rooftop.floorY, 8.4);
+
+  const jumpOff = getMultiFloorInteriorHeight(0, 10.5, 8.4);
+  assert.equal(jumpOff.offLedge, true);
+  assert.equal(jumpOff.floorY, 0, 'Jumping off rooftop ledge drops to ground level');
+});
+
+test('5x Indian State expansion has ~5x area, new regions, lake, mountain, restricted base, and chunk streaming', () => {
+  assert.ok(WORLD_RADIUS >= 550, '5x state radius >= 550m (~5x area vs 260m)');
+  assert.equal(getDistrictAt(-360, -240), 'Ujjainpur Town');
+  assert.equal(getDistrictAt(360, -310), 'Sanchi Hill Town');
+  assert.equal(getDistrictAt(-380, 260), 'Riverbend Village');
+  assert.equal(getDistrictAt(410, 220), 'ISRA Vikram Spaceport');
+  assert.equal(getDistrictAt(-410, -30), 'Garuda Restricted Base');
+  assert.equal(isInsideRestrictedZone(-410, -30), true);
+  assert.ok(getWaterDepthAt(-245, 375) > 2.5, 'Satpura Lake is deep and swimmable');
+  assert.ok(groundHeightAt(0, -435) > 20, 'Vindhya Mountain peak rises above 20m');
+
+  const chunks = getActiveStreamChunks(0, 0, 180, 320);
+  assert.ok(chunks.length >= 9 && chunks.length <= 25, 'Chunk streamer returns localized active chunks');
+  assert.ok(chunks.includes('0,0'));
+});
+
+test('stepSpacecraftFlight moves spacecraft in 3D zero-G and manages fuel & energy', () => {
+  let ship = { x: 0, y: 2600, z: 0, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, fuel: 100, energy: 100 };
+  for (let i = 0; i < 20; i++) {
+    ship = stepSpacecraftFlight(
+      ship,
+      { thrust: 1, strafe: 0, yawDelta: 0.2, vertical: 0.5, boost: true },
+      0.05
+    );
+  }
+  assert.ok(ship.z > 5, 'Spacecraft accelerates forward in zero-G');
+  assert.ok(ship.y > 2602, 'Vertical thrusters climb in 3D space');
+  assert.ok(ship.fuel < 100 && ship.energy < 100, 'Thrusters and boost consume fuel & energy');
+});
+
+test('climbable Vindhya Mountain reaches 62m peak with smooth trail & climbing slope detection', () => {
+  const baseH = groundHeightAt(0, -315);
+  const obsH = groundHeightAt(0, -378);
+  const midSlope = evaluateMountainSlope(0, -408);
+  const peakH = groundHeightAt(0, -435);
+
+  assert.ok(obsH > baseH + 8, 'Observatory plateau sits above foothills on drivable road');
+  assert.ok(peakH >= VINDHYA_PEAK_HEIGHT - 0.5, 'Vindhya Summit Peak reaches 62m');
+  assert.equal(midSlope.isClimbing, true, 'Steep mountain face activates climbing mode');
+  assert.ok(midSlope.speedMultiplier >= 0.5 && midSlope.speedMultiplier < 1.0, 'Climbing applies steady upward grip speed without blocking');
+});
+
+test('continuous ocean surrounds all four sides of mainland and defines 5 interconnected ocean regions & 9 visitable islands', () => {
+  // All 4 cardinal sides outside mainland coastline are deep navigable ocean
+  assert.ok(getWaterDepthAt(0, -720) > 6, 'Northern Ocean surrounds north coast');
+  assert.ok(getWaterDepthAt(0, 720) > 6, 'Southern Ocean surrounds south coast');
+  assert.ok(getWaterDepthAt(720, 0) > 6, 'Eastern Ocean surrounds east coast');
+  assert.ok(getWaterDepthAt(-720, 0) > 6, 'Western Ocean surrounds west coast');
+
+  // All 5 Ocean Regions identified cleanly
+  assert.equal(OCEAN_REGIONS.length, 5);
+  assert.equal(getOceanRegionAt(0, -900).id, 'northern_ocean');
+  assert.equal(getOceanRegionAt(0, 900).id, 'southern_ocean');
+  assert.equal(getOceanRegionAt(900, 0).id, 'eastern_ocean');
+  assert.equal(getOceanRegionAt(-900, 0).id, 'western_ocean');
+  assert.equal(getOceanRegionAt(1020, 980).id, 'central_ocean');
+
+  // Every island in all 5 regions has dry playable ground & port
+  assert.equal(ISLAND_DEFS.length, 9);
+  for (const isl of ISLAND_DEFS) {
+    assert.ok(groundHeightAt(isl.x, isl.z) > 1.5, `${isl.name} has solid dry land`);
+    assert.equal(getIslandAt(isl.x, isl.z)?.id, isl.id);
+  }
+  // Sahyadri Peak Island has a climbable island mountain peak (>40m)
+  assert.ok(groundHeightAt(-1060 - 180 * 0.14, -140 - 180 * 0.24) > 40, 'Sahyadri Peak Island has 48m climbable peak');
+  // Mahasagar Grand Island bridge spans its harbour channel cleanly
+  assert.ok(groundHeightAt(1020, 980 + 78) >= 4.0, 'Mahasagar Grand Island bridge deck is solid');
+  assert.ok(PORT_DEFS.length >= 13 && SHIPPING_ROUTES.length >= 10);
+});
+
+test('stepBoatPhysics floats on waves, steers/accelerates across ocean, and stops cleanly at beaches', () => {
+  const wave = getOceanWaveHeight(750, 750, 2.5);
+  assert.ok(Math.abs(wave) <= 1.2, 'Ocean wave height stays realistic');
+
+  let boat = { x: 680, y: WATER_SURFACE_Y, z: 40, yaw: Math.PI * 0.5, pitch: 0, roll: 0, speed: 0, groundedShore: false };
+  const specs = { maxSpeed: 36, acceleration: 20, handling: 2.2 };
+  for (let i = 0; i < 20; i++) {
+    boat = stepBoatPhysics(boat, { throttle: 1, brake: 0, steer: 0.2, handbrake: false }, specs, i * 0.05, 0.05);
+  }
+  assert.ok(boat.speed > 10, 'Boat accelerates smoothly across open ocean');
+  assert.ok(boat.x > 690, 'Boat sails eastward toward Eastern Ocean islands');
+  assert.ok(Math.abs(boat.y - WATER_SURFACE_Y) < 1.0, 'Boat floats cleanly at ocean surface');
+
+  // Driving directly toward mainland beach stops cleanly at shore without sailing onto land
+  let shoreBoat = { x: 562, y: WATER_SURFACE_Y, z: 0, yaw: -Math.PI * 0.5, pitch: 0, roll: 0, speed: 12, groundedShore: false };
+  for (let i = 0; i < 30; i++) {
+    shoreBoat = stepBoatPhysics(shoreBoat, { throttle: 1, brake: 0, steer: 0, handbrake: false }, specs, i * 0.05, 0.05);
+  }
+  assert.ok(shoreBoat.x > 528, 'Boat cannot sail up onto dry mainland city');
+  assert.ok(OCEAN_WORLD_LIMIT >= 1500, 'Defined ocean playable boundary exists');
+  assert.ok(getNearestPort(60, 558, 30)?.port.id === 'port_main_south');
+});
+
+test('analytic 2-bone IK solver and foot-slope grounding stay finite and bend naturally on mountain slopes', () => {
+  const ik = solveTwoBoneIK(0.44, 0.43, -0.75, 0.14, 1);
+  assert.ok(Number.isFinite(ik.upperAngle) && Number.isFinite(ik.lowerAngle));
+  assert.ok(ik.lowerAngle > 0.1, 'Knee flexes forward when foot raises');
+
+  const flat = computeFootSlopeIK(0, 0, false);
+  const steep = computeFootSlopeIK(28, Math.PI * 0.5, true);
+  assert.ok(steep.pelvisDrop > flat.pelvisDrop, 'Pelvis drops slightly to keep feet grounded on steep slopes');
+  assert.ok(steep.leftAnklePitch < -0.2, 'Ankle tilts to match upward incline');
+
+  const blended = blendRigScalar(0, 1.0, 12, 0.05);
+  assert.ok(blended > 0.3 && blended < 0.8, 'Exponential rig pose blending interpolates smoothly');
+});
+
+test('independent 24h NPC scheduler handles full daily routine plus festival, protest, and panic reactions', () => {
+  const profile: NpcScheduleProfile = {
+    id: 'npc_test',
+    personality: 'Streetwise',
+    occupation: 'Merchant',
+    homePos: { x: -60, z: -12 },
+    workPos: { x: -34, z: -18 },
+    shopPos: { x: 40, z: -24 },
+    diningPos: { x: -36, z: 18 },
+    socialPos: { x: 0, z: 20 },
+    wakeHour: 6.5,
+    workStartHour: 8.5,
+    lunchHour: 13.0,
+    workEndHour: 17.5,
+    sleepHour: 22.5,
+  };
+
+  assert.equal(evaluateNpcSchedule(profile, 2.0).activity, 'sleeping');
+  assert.equal(evaluateNpcSchedule(profile, 6.8).activity, 'waking');
+  assert.equal(evaluateNpcSchedule(profile, 7.8).activity, 'commuting');
+  assert.equal(evaluateNpcSchedule(profile, 10.5).activity, 'working');
+  assert.equal(evaluateNpcSchedule(profile, 13.5).activity, 'dining');
+  assert.equal(evaluateNpcSchedule(profile, 18.0).activity, 'shopping');
+  assert.equal(evaluateNpcSchedule(profile, 20.0).activity, 'socializing');
+  assert.equal(evaluateNpcSchedule(profile, 21.8).activity, 'returning_home');
+
+  assert.equal(evaluateNpcSchedule(profile, 18.0, { festivalActive: true }).activity, 'cheering');
+  assert.equal(evaluateNpcSchedule(profile, 18.0, { citizenMood: 'Restless' }).activity, 'protesting');
+  assert.equal(evaluateNpcSchedule(profile, 12.0, { panicActive: true }).activity, 'fleeing');
+});
+
+test('dynamic world simulation cycles 4 seasons, computes business empire P&L, advances 3D construction, and updates mood', () => {
+  assert.equal(getSeasonForDay(1), 'summer');
+  assert.equal(getSeasonForDay(4), 'monsoon');
+  assert.equal(getSeasonForDay(7), 'autumn');
+  assert.equal(getSeasonForDay(10), 'winter');
+  assert.ok(getSeasonAtmosphere('monsoon').rainChance > getSeasonAtmosphere('summer').rainChance);
+
+  const world = createInitialDynamicWorldState();
+  world.businesses[0].owned = true;
+  world.businesses[0].level = 3;
+  world.businesses[0].employees = 8;
+
+  const pnl = computeBusinessEmpireSummary(world.businesses, world.economicGrowthRate, false);
+  const pnlTaxCut = computeBusinessEmpireSummary(world.businesses, world.economicGrowthRate, true);
+  assert.equal(pnl.ownedCount, 1);
+  assert.ok(pnl.grossRevenuePerHour > pnl.totalExpensesPerHour);
+  assert.ok(pnlTaxCut.netProfitPerHour > pnl.netProfitPerHour, 'Mayor tax cut increases business net profit');
+
+  const initSave = createInitialSaveData();
+  const step1 = stepDynamicWorldHour(world, { ...initSave.politics, publicReputation: 88, festivalActive: true }, 4);
+  assert.equal(step1.nextWorld.season, 'monsoon');
+  assert.equal(step1.nextWorld.citizenMood, 'Thriving');
+  assert.ok(step1.nextWorld.cityPopulation > world.cityPopulation);
+  assert.ok(
+    step1.nextWorld.constructionProjects[0].progress > world.constructionProjects[0].progress,
+    'Active construction project advances automatically each hour'
+  );
+  assert.ok(step1.hourlyBusinessNet > 0);
+});
+
+

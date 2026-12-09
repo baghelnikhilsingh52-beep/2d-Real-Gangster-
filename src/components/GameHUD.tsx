@@ -48,7 +48,10 @@ interface GameHUDProps {
   onBlockChange: (blocking: boolean) => void;
   onDodge: () => void;
   onReload: () => void;
-  onInteriorAction?: (action: 'sleep' | 'eat' | 'decorate' | 'wardrobe' | 'exit') => void;
+  onInteriorAction?: (
+    action: 'sleep' | 'sleep_morning' | 'eat' | 'tv' | 'computer' | 'save' | 'decorate' | 'wardrobe' | 'intel' | 'exit'
+  ) => void;
+  activeTvChannelLabel?: string | null;
   onUseElevator?: (floor: 1 | 2 | 3) => void;
   onToggleInteriorDoor?: () => void;
   onLaunchRocket?: () => void;
@@ -92,6 +95,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onDodge,
   onReload,
   onInteriorAction,
+  activeTvChannelLabel,
   onUseElevator,
   onToggleInteriorDoor,
   onLaunchRocket,
@@ -334,6 +338,15 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         ctx.lineTo(bx - 3.2, by + 2.8);
         ctx.closePath();
         ctx.fill();
+      } else if (b.kind === 'secret') {
+        ctx.fillStyle = '#22d3ee';
+        ctx.beginPath();
+        ctx.moveTo(bx, by - 3.6);
+        ctx.lineTo(bx + 3.6, by);
+        ctx.lineTo(bx, by + 3.6);
+        ctx.lineTo(bx - 3.6, by);
+        ctx.closePath();
+        ctx.fill();
       } else if (b.kind === 'waypoint') {
         ctx.fillStyle = '#fbbf24';
         ctx.beginPath();
@@ -545,7 +558,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               >
                 <Target className="w-4 h-4 sm:w-5 sm:h-5" />
                 <span className="absolute -bottom-1 -right-1 px-1 rounded bg-[#7f1d1d] border border-[#fca5a5]/50 text-[8px] font-bold text-white tabular-nums leading-tight">
-                  {completedMissionsCount}/200
+                  {completedMissionsCount}/210
                 </span>
               </button>
 
@@ -762,6 +775,15 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               </div>
             )}
 
+            {hud.nearbySecretName && !hud.insidePropertyId && (
+              <div
+                className="rounded-lg px-2.5 py-1 border border-cyan-400/70 bg-[#081a24] text-[10px] sm:text-xs font-display font-bold tracking-wider text-cyan-200"
+                data-testid="hud-secret-chip"
+              >
+                CLASSIFIED SITE: {hud.nearbySecretName}
+              </div>
+            )}
+
             {hud.policeAlertText && (
               <div
                 className={`rounded-lg px-2.5 py-1 border text-[11px] sm:text-xs font-display font-bold tracking-wider text-white ${
@@ -772,6 +794,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 data-testid="hud-police-alert"
               >
                 {hud.policeAlertText}
+                {hud.activePoliceForce ? ` · ${hud.activePoliceForce}` : ''}
               </div>
             )}
           </div>
@@ -814,7 +837,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             >
               <div className="hud-panel rounded-lg px-2.5 py-1.5 flex items-center gap-1 text-[10px] sm:text-xs font-bold text-[#fde68a]">
                 <span data-testid="interior-floor-indicator">
-                  {hud.onRooftop ? 'ROOFTOP' : `FLOOR ${hud.currentFloor}`}
+                  {hud.currentHomeRoom || (hud.onRooftop ? 'ROOFTOP' : `FLOOR ${hud.currentFloor}`)}
                 </span>
                 {onUseElevator && (
                   <>
@@ -850,42 +873,97 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 )}
               </div>
 
-              {hud.insideBuildingType === 'house' && onInteriorAction && (
-                <div className="flex flex-wrap items-center gap-1">
+              {(hud.insideBuildingType === 'house' || hud.insideBuildingType === 'apartment') && onInteriorAction && (
+                <div className="flex flex-wrap items-center justify-center gap-1" data-testid="home-lifestyle-dock">
                   <button
                     type="button"
                     tabIndex={-1}
+                    data-testid="home-action-sleep"
                     {...instantTap(() => onInteriorAction('sleep'))}
-                    className="hud-btn px-2.5 py-1.5 rounded-lg text-[10px] font-semibold text-[#fbbf24] cursor-pointer touch-none"
+                    className="hud-btn px-2 py-1.5 rounded-lg text-[10px] font-semibold text-[#fbbf24] cursor-pointer touch-none"
                   >
-                    Sleep
+                    Sleep 8h
                   </button>
                   <button
                     type="button"
                     tabIndex={-1}
+                    data-testid="home-action-morning"
+                    {...instantTap(() => onInteriorAction('sleep_morning'))}
+                    className="hud-btn px-2 py-1.5 rounded-lg text-[10px] font-semibold text-[#fde68a] cursor-pointer touch-none"
+                  >
+                    Morning
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="home-action-cook"
                     {...instantTap(() => onInteriorAction('eat'))}
-                    className="hud-btn px-2.5 py-1.5 rounded-lg text-[10px] font-semibold text-[#f5e6d3] cursor-pointer touch-none"
+                    className="hud-btn px-2 py-1.5 rounded-lg text-[10px] font-semibold text-[#f5e6d3] cursor-pointer touch-none"
                   >
-                    Eat
+                    Cook/Eat
                   </button>
                   <button
                     type="button"
                     tabIndex={-1}
+                    data-testid="home-action-tv"
+                    {...instantTap(() => onInteriorAction('tv'))}
+                    className="hud-btn px-2 py-1.5 rounded-lg text-[10px] font-semibold text-[#7dd3fc] cursor-pointer touch-none"
+                  >
+                    {activeTvChannelLabel ? `TV: ${activeTvChannelLabel}` : 'Watch TV'}
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="home-action-computer"
+                    {...instantTap(() => onInteriorAction('computer'))}
+                    className="hud-btn px-2 py-1.5 rounded-lg text-[10px] font-semibold text-[#c4b5fd] cursor-pointer touch-none"
+                  >
+                    Computer
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="home-action-decorate"
                     {...instantTap(() => onInteriorAction('decorate'))}
-                    className="hud-btn px-2.5 py-1.5 rounded-lg text-[10px] font-semibold text-[#f5e6d3] cursor-pointer touch-none"
+                    className="hud-btn px-2 py-1.5 rounded-lg text-[10px] font-semibold text-[#f5e6d3] cursor-pointer touch-none"
                   >
                     Decor
                   </button>
                   <button
                     type="button"
                     tabIndex={-1}
+                    data-testid="home-action-wardrobe"
                     {...instantTap(() => onInteriorAction('wardrobe'))}
-                    className="hud-btn px-2.5 py-1.5 rounded-lg text-[10px] font-semibold text-[#f5e6d3] cursor-pointer touch-none"
+                    className="hud-btn px-2 py-1.5 rounded-lg text-[10px] font-semibold text-[#f5e6d3] cursor-pointer touch-none"
                   >
-                    Clothes
+                    Wardrobe
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="home-action-save"
+                    {...instantTap(() => onInteriorAction('save'))}
+                    className="hud-btn px-2 py-1.5 rounded-lg text-[10px] font-semibold text-[#86efac] cursor-pointer touch-none"
+                  >
+                    Save
                   </button>
                 </div>
               )}
+
+              {(hud.insideBuildingType === 'secret_lab' ||
+                hud.insideBuildingType === 'alien_chamber' ||
+                hud.insideBuildingType === 'moon_archive') &&
+                onInteriorAction && (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    data-testid="secret-lab-intel-btn"
+                    {...instantTap(() => onInteriorAction('intel'))}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-600 text-white text-[10px] sm:text-xs font-bold uppercase tracking-wider cursor-pointer touch-none"
+                  >
+                    Access Classified Archive
+                  </button>
+                )}
 
               {onInteriorAction && (
                 <button

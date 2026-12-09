@@ -55,9 +55,12 @@ export class OceanArchipelagoSystem {
   private marineLife: MarineActor[] = [];
   private waveBasePos: Float32Array;
   private lastWaveAnimSec = 0;
+  private readonly dayColor = new THREE.Color(0x1680a6);
+  private readonly duskColor = new THREE.Color(0x3a5278);
+  private readonly nightColor = new THREE.Color(0x0b2239);
 
   constructor(waterMap: THREE.Texture) {
-    // 1) Continuous Deep Surrounding Ocean covering all 4 sides of the state up to OCEAN_WORLD_LIMIT + horizon
+    // 1) Continuous Deep Surrounding Ocean Ring with a clean central mainland cutout so ocean NEVER clips into mainland terrain or mountains!
     this.oceanMat = new THREE.MeshPhysicalMaterial({
       color: 0x16789c,
       map: waterMap,
@@ -69,14 +72,18 @@ export class OceanArchipelagoSystem {
       side: THREE.DoubleSide,
     });
 
-    const oceanSpan = OCEAN_WORLD_LIMIT * 2.55;
-    const farOceanGeo = new THREE.PlaneGeometry(oceanSpan, oceanSpan, 1, 1);
+    const farOceanGeo = new THREE.RingGeometry(
+      MAINLAND_COAST_START - 24,
+      OCEAN_WORLD_LIMIT * 2.55,
+      96,
+      6
+    );
     farOceanGeo.rotateX(-Math.PI / 2);
     this.oceanMesh = new THREE.Mesh(farOceanGeo, this.oceanMat);
     this.oceanMesh.position.set(0, WATER_SURFACE_Y - 0.04, 0);
     this.group.add(this.oceanMesh);
 
-    // 2) Dynamic Animated Local Wave Patch that follows the player across the ocean for crisp rolling 3D waves
+    // 2) Dynamic Animated Local Wave Patch (only visible near coastline/ocean, and masked below dry land/island terrain!)
     const localGeo = new THREE.PlaneGeometry(340, 340, 26, 26);
     localGeo.rotateX(-Math.PI / 2);
     this.waveBasePos = new Float32Array(localGeo.attributes.position.array.length);
@@ -92,6 +99,7 @@ export class OceanArchipelagoSystem {
     });
     this.localWaveMesh = new THREE.Mesh(localGeo, localWaveMat);
     this.localWaveMesh.position.set(0, WATER_SURFACE_Y, 0);
+    this.localWaveMesh.visible = false;
     this.group.add(this.localWaveMesh);
 
     // 3) Deep Underwater Seabed + Mainland Golden Sand Beach Ring + Boundary Buoys
@@ -423,6 +431,16 @@ export class OceanArchipelagoSystem {
       roofTrim.position.y = h + 0.32;
       bGroup.add(roofTrim);
 
+      if (def.architectureStyle === 'wooden') {
+        const gable = new THREE.Mesh(
+          new THREE.ConeGeometry(Math.max(w, d) * 0.72, 3.2, 4),
+          new THREE.MeshStandardMaterial({ color: '#6b2c1a', roughness: 0.85 })
+        );
+        gable.position.y = h + 2.2;
+        gable.rotation.y = Math.PI * 0.25;
+        bGroup.add(gable);
+      }
+
       // Architectural window rows
       const floors = Math.max(1, Math.min(8, Math.floor(h / 4.2)));
       for (let f = 0; f < floors; f++) {
@@ -508,21 +526,21 @@ export class OceanArchipelagoSystem {
       }
       addBuilding(92, -32, 22, 14, 13, '#e2e8f0', '#0284c7', 'International Airport Terminal', 'office', bi++);
 
-      // Mahasagar Grand Harbour Bridge spanning southern canal at localZ = +78
+      // Mahasagar Grand Harbour Bridge spanning southern canal at localZ = +120
       const bridgeDeck = new THREE.Mesh(
-        new THREE.BoxGeometry(44, 0.85, 18),
+        new THREE.BoxGeometry(56, 0.9, 20),
         new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.8 })
       );
-      bridgeDeck.position.set(def.x, 4.2, def.z + 78);
+      bridgeDeck.position.set(def.x, 4.2, def.z + 120);
       detailGroup.add(bridgeDeck);
-      for (const px of [-14, 14]) {
+      for (const px of [-18, 18]) {
         const pylon = new THREE.Mesh(
-          new THREE.BoxGeometry(1.4, 14, 1.4),
+          new THREE.BoxGeometry(1.6, 16, 1.6),
           new THREE.MeshStandardMaterial({ color: '#a78bfa', metalness: 0.4, roughness: 0.35 })
         );
-        pylon.position.set(def.x + px, 8.5, def.z + 70);
+        pylon.position.set(def.x + px, 9.2, def.z + 111);
         const pylon2 = pylon.clone();
-        pylon2.position.z = def.z + 86;
+        pylon2.position.z = def.z + 129;
         detailGroup.add(pylon, pylon2);
       }
     } else if (def.theme === 'resort') {
@@ -562,6 +580,22 @@ export class OceanArchipelagoSystem {
         beacon.position.set(px, py + 3.2, pz);
         detailGroup.add(beacon);
       }
+    } else if (def.theme === 'secret_research') {
+      // Restricted Secret Research Atoll (Atoll-X): Obsidian bunker, containment tower, radar dome & helipad
+      addBuilding(0, -18, 22, 16, 14, '#1e293b', '#22d3ee', 'Atoll-X Containment Lab', 'alien_chamber', bi++);
+      addBuilding(-42, 14, 16, 14, 11, '#334155', '#ef4444', 'Black-Site Security Bunker', 'secret_lab', bi++);
+      addBuilding(42, 14, 16, 14, 12, '#0f172a', '#06b6d4', 'Deep-Ocean Telemetry Vault', 'secret_lab', bi++);
+      const dome = new THREE.Mesh(
+        new THREE.SphereGeometry(12, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.5),
+        new THREE.MeshStandardMaterial({ color: '#38bdf8', emissive: '#0891b2', emissiveIntensity: 0.45, roughness: 0.2 })
+      );
+      dome.position.set(def.x, yBase + 14, def.z - 18);
+      const beacon = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.45, 0.65, 22, 8),
+        new THREE.MeshStandardMaterial({ color: '#22d3ee', emissive: '#06b6d4', emissiveIntensity: 1.1 })
+      );
+      beacon.position.set(def.x + 28, yBase + 11, def.z - 36);
+      detailGroup.add(dome, beacon);
     } else {
       // Coastal City & Fishing Village islands (Region 1 & Region 3 cays)
       addBuilding(24, 24, 15, 13, 14, '#f5e7d0', '#0284c7', 'Coastal Market Arcade', 'shop', bi++);
@@ -643,34 +677,43 @@ export class OceanArchipelagoSystem {
       return { activeIslands: 0, activeColliders: [], activeBuildings: [] };
     }
 
-    // Day/night ocean water reflection & tint
-    const dayColor = new THREE.Color(0x1680a6);
-    const duskColor = new THREE.Color(0x3a5278);
-    const nightColor = new THREE.Color(0x0b2239);
+    // Day/night ocean water reflection & tint (zero per-frame allocations)
     if (sunElevation > 0.15) {
-      this.oceanMat.color.copy(dayColor);
+      this.oceanMat.color.copy(this.dayColor);
     } else if (sunElevation > -0.15) {
-      this.oceanMat.color.copy(duskColor).lerp(dayColor, (sunElevation + 0.15) / 0.3);
+      this.oceanMat.color.copy(this.duskColor).lerp(this.dayColor, (sunElevation + 0.15) / 0.3);
     } else {
-      this.oceanMat.color.copy(nightColor).lerp(duskColor, Math.max(0, 1 + (sunElevation + 0.15) * 3));
+      this.oceanMat.color.copy(this.nightColor).lerp(this.duskColor, Math.max(0, 1 + (sunElevation + 0.15) * 3));
     }
 
-    // Snap local animated wave mesh smoothly around the player in 24m grid steps
-    const snapX = Math.round(playerX / 24) * 24;
-    const snapZ = Math.round(playerZ / 24) * 24;
-    this.localWaveMesh.position.set(snapX, WATER_SURFACE_Y, snapZ);
+    // Only show & animate local wave mesh near coastline or out at sea (NEVER over inland city or Vindhya Mountains!)
+    const radialDist = Math.hypot(playerX, playerZ);
+    const nearOcean = radialDist > MAINLAND_COAST_START - 190;
+    this.localWaveMesh.visible = nearOcean;
 
-    // Animate local wave vertices at ~18Hz for silky waves with negligible CPU cost
-    if (elapsedSec - this.lastWaveAnimSec >= 0.055) {
-      this.lastWaveAnimSec = elapsedSec;
-      const posAttr = this.localWaveMesh.geometry.attributes.position as THREE.BufferAttribute;
-      for (let i = 0; i < posAttr.count; i++) {
-        const bx = this.waveBasePos[i * 3];
-        const bz = this.waveBasePos[i * 3 + 2];
-        const wy = getOceanWaveHeight(snapX + bx, snapZ + bz, elapsedSec);
-        posAttr.setY(i, wy);
+    if (nearOcean) {
+      const snapX = Math.round(playerX / 24) * 24;
+      const snapZ = Math.round(playerZ / 24) * 24;
+      this.localWaveMesh.position.set(snapX, WATER_SURFACE_Y, snapZ);
+
+      if (elapsedSec - this.lastWaveAnimSec >= 0.055) {
+        this.lastWaveAnimSec = elapsedSec;
+        const posAttr = this.localWaveMesh.geometry.attributes.position as THREE.BufferAttribute;
+        for (let i = 0; i < posAttr.count; i++) {
+          const bx = this.waveBasePos[i * 3];
+          const bz = this.waveBasePos[i * 3 + 2];
+          const wx = snapX + bx;
+          const wz = snapZ + bz;
+          // Mask wave vertices that fall over dry mainland/island terrain or mountain slopes below the ground
+          const bedY = terrainBedHeightAt(wx, wz);
+          if (bedY > WATER_SURFACE_Y - 0.04) {
+            posAttr.setY(i, -2.6);
+          } else {
+            posAttr.setY(i, getOceanWaveHeight(wx, wz, elapsedSec));
+          }
+        }
+        posAttr.needsUpdate = true;
       }
-      posAttr.needsUpdate = true;
     }
 
     // Stream islands in/out smoothly (LOD silhouette stays visible on horizon, full city loads within streamDist)

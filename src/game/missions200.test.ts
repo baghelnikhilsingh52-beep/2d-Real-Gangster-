@@ -24,6 +24,9 @@ test('MISSION_CATALOG_200 contains exactly 200 unique playable missions across a
     rescue_emergency: 15,
     social_development: 20,
     space_exploration: 20,
+    alien_mystery: 0,
+    moon_conspiracy_fiction: 0,
+    secret_ops: 0,
   };
 
   let sum = 0;

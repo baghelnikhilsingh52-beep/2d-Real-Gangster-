@@ -9,12 +9,15 @@ import {
   DistrictTerritoryState,
   DynamicWorldState,
   GalleryPhoto,
+  HomeLayoutPreset,
+  MegaWorldProgressState,
   OrgMemberRole,
   OrgMemberState,
   OwnedVehicle,
   OwnedWeaponState,
   PlayableVehicleType,
   PoliticalState,
+  PropertyCategory,
   SavedOutfit,
   SmartphoneAppId,
   SmsMessage,
@@ -39,6 +42,15 @@ import { computeTerritoryTribute, formatClock } from '../game/worldLogic';
 import { computeBusinessEmpireSummary } from '../game/worldSim';
 import { isMissionUnlocked } from '../game/missions200';
 import { MusicPlayerState } from '../game/audio';
+import {
+  CITY_GOVERNMENTS,
+  CLASSIFIED_DOCUMENTS,
+  computePropertySellValue,
+  computeRealEstateHourlyCashflow,
+  HOME_LAYOUT_PRESETS,
+  HOME_WALL_COLOR_PRESETS,
+  SECRET_LOCATIONS,
+} from '../game/megaWorld';
 
 interface SmartphoneModalProps {
   openApp: SmartphoneAppId;
@@ -77,6 +89,7 @@ interface SmartphoneModalProps {
   politics: PoliticalState;
   destruction: DestructionStats;
   worldSim: DynamicWorldState;
+  megaWorld?: MegaWorldProgressState;
   onSetWaypoint: (x: number, z: number, label: string, fastTravel: boolean) => void;
   onAcceptJob: (jobId: string) => void;
   onCancelJob: () => void;
@@ -90,8 +103,12 @@ interface SmartphoneModalProps {
   onSummonVehicle: (vehId: string) => void;
   onToggleGarage: (vehId: string) => void;
   onBuyProperty: (propId: string) => void;
+  onSellProperty?: (propId: string) => void;
+  onToggleLeaseProperty?: (propId: string) => void;
+  onCustomizeProperty?: (propId: string, patch: { wallColor?: string; layout?: HomeLayoutPreset }) => void;
   onEnterProperty: (propId: string) => void;
   onBuyFurniture: (furnId: string) => void;
+  onUpgradeClearance?: () => void;
   onUpdateAppearance: (patch: Partial<CharacterAppearance>) => void;
   onBuyOrEquipOutfit: (outfitId: string) => void;
   onSaveOutfitPreset: (name: string) => void;
@@ -137,9 +154,12 @@ interface SmartphoneModalProps {
 }
 
 const APP_TILES: { id: SmartphoneAppId; label: string; color: string; icon: string }[] = [
-  { id: 'maps', label: 'Maps GPS', color: '#0f766e', icon: '🗺' },
+  { id: 'maps', label: 'Atlas Map', color: '#0f766e', icon: '🗺' },
   { id: 'space', label: 'ISRA Space', color: '#0891b2', icon: '🚀' },
-  { id: 'missions', label: '200 Missions', color: '#991b1b', icon: '🎯' },
+  { id: 'missions', label: 'Missions', color: '#991b1b', icon: '🎯' },
+  { id: 'intel', label: 'Intel Files', color: '#0e7490', icon: '🛸' },
+  { id: 'cities', label: '6 Cities', color: '#4338ca', icon: '🏙' },
+  { id: 'properties', label: 'Real Estate', color: '#9a3412', icon: '🏠' },
   { id: 'weapons', label: 'Weapons', color: '#dc2626', icon: '🔫' },
   { id: 'medical', label: 'Medical', color: '#059669', icon: '🏥' },
   { id: 'territory', label: 'Territory', color: '#ea580c', icon: '🏴' },
@@ -147,7 +167,6 @@ const APP_TILES: { id: SmartphoneAppId; label: string; color: string; icon: stri
   { id: 'organization', label: 'Syndicate', color: '#7e22ce', icon: '👑' },
   { id: 'jobs', label: 'Business', color: '#d97706', icon: '💼' },
   { id: 'vehicles', label: 'Vehicles', color: '#b91c1c', icon: '🏎' },
-  { id: 'properties', label: 'Homes', color: '#9a3412', icon: '🏠' },
   { id: 'wardrobe', label: 'Style', color: '#be185d', icon: '👘' },
   { id: 'banking', label: 'Bank', color: '#1d4ed8', icon: '🏦' },
   { id: 'music', label: 'Music', color: '#7c3aed', icon: '🎵' },
@@ -203,13 +222,17 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
     politics,
     destruction,
     worldSim,
+    megaWorld,
   } = props;
 
   const [selectedColor, setSelectedColor] = useState(VEHICLE_COLORS[0].hex);
   const [vehCategory, setVehCategory] = useState<'all' | VehicleCategory>('all');
   const [bankAmount, setBankAmount] = useState('1000');
   const [presetName, setPresetName] = useState('');
-  const [propTab, setPropTab] = useState<'homes' | 'furniture'>('homes');
+  const [propTab, setPropTab] = useState<'homes' | 'customize' | 'furniture'>('homes');
+  const [propCatFilter, setPropCatFilter] = useState<'all' | PropertyCategory>('all');
+  const [selectedCustomPropId, setSelectedCustomPropId] = useState<string>(ownedProperties[0] || 'prop_shanti_flat');
+  const [intelTab, setIntelTab] = useState<'sites' | 'docs'>('sites');
   const [orgNameDraft, setOrgNameDraft] = useState(organizationName);
   const [customPartyDraft, setCustomPartyDraft] = useState('');
   const [jobsTab, setJobsTab] = useState<'empire' | 'gigs'>('empire');
@@ -835,92 +858,310 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
             </div>
           )}
 
-          {/* PROPERTIES & FURNITURE */}
+          {/* REAL ESTATE MARKET (ALL 10 CATEGORIES), RENTING & HOME CUSTOMIZATION */}
           {openApp === 'properties' && (
-            <div className="flex flex-col gap-2.5">
-              <div className="grid grid-cols-2 gap-1.5">
+            <div className="flex flex-col gap-2.5" data-testid="phone-properties-app">
+              {(() => {
+                const leased = megaWorld?.leasedProperties || [];
+                const cashflow = computeRealEstateHourlyCashflow(ownedProperties, leased);
+                return (
+                  <div className="p-2.5 rounded-xl bg-[#241a13] border border-[#e8b86d]/35 flex flex-col gap-1">
+                    <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-[#d6b68d]">
+                      <span>Portfolio · {ownedProperties.length} Owned · {cashflow.leasedCount} Leased</span>
+                      <span className={cashflow.netHourlyIncome >= 0 ? 'text-[#4ade80] font-bold' : 'text-[#fca5a5] font-bold'}>
+                        Net {cashflow.netHourlyIncome >= 0 ? '+' : ''}₹{cashflow.netHourlyIncome}/hr
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-[#cbb092]">
+                      <span>Rent Income: +₹{cashflow.grossRent}/hr</span>
+                      <span>Upkeep: -₹{cashflow.totalUpkeep}/hr</span>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
+                  data-testid="prop-tab-homes"
                   onClick={() => setPropTab('homes')}
-                  className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  className={`py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
                     propTab === 'homes' ? 'bg-[#d97706] text-[#140d08]' : 'bg-[#261c15] text-[#e8d5bd]'
                   }`}
                 >
-                  Houses & Flats
+                  Market ({PROPERTY_CATALOG.length})
                 </button>
                 <button
                   type="button"
+                  data-testid="prop-tab-customize"
+                  onClick={() => setPropTab('customize')}
+                  className={`py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
+                    propTab === 'customize' ? 'bg-[#d97706] text-[#140d08]' : 'bg-[#261c15] text-[#e8d5bd]'
+                  }`}
+                >
+                  Customize
+                </button>
+                <button
+                  type="button"
+                  data-testid="prop-tab-furniture"
                   onClick={() => setPropTab('furniture')}
-                  className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                  className={`py-1.5 rounded-lg text-[11px] font-bold cursor-pointer ${
                     propTab === 'furniture' ? 'bg-[#d97706] text-[#140d08]' : 'bg-[#261c15] text-[#e8d5bd]'
                   }`}
                 >
-                  Interior Decor
+                  Decor
                 </button>
               </div>
 
-              {propTab === 'homes'
-                ? PROPERTY_CATALOG.map((prop) => {
+              {propTab === 'homes' && (
+                <>
+                  <div className="flex flex-wrap gap-1">
+                    {(
+                      [
+                        { id: 'all', label: 'All 10 Types' },
+                        { id: 'village_house', label: 'Village' },
+                        { id: 'wooden_cottage', label: 'Wooden' },
+                        { id: 'traditional_house', label: 'Traditional' },
+                        { id: 'modern_apartment', label: 'Apartment' },
+                        { id: 'luxury_villa', label: 'Villa' },
+                        { id: 'glass_penthouse', label: 'Penthouse' },
+                        { id: 'mountain_cabin', label: 'Cabin' },
+                        { id: 'beach_house', label: 'Beach' },
+                        { id: 'commercial_property', label: 'Commercial' },
+                        { id: 'large_mansion', label: 'Mansion' },
+                      ] as const
+                    ).map((cat) => (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setPropCatFilter(cat.id)}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                          propCatFilter === cat.id
+                            ? 'bg-[#fbbf24] text-[#140d08]'
+                            : 'bg-[#261c15] text-[#d6b68d]'
+                        }`}
+                      >
+                        {cat.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {PROPERTY_CATALOG.filter((p) => propCatFilter === 'all' || p.category === propCatFilter).map((prop) => {
                     const owned = ownedProperties.includes(prop.id);
+                    const isLeased = (megaWorld?.leasedProperties || []).includes(prop.id);
+                    const sellValue = computePropertySellValue(prop);
                     return (
                       <div
                         key={prop.id}
-                        className="p-3 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex flex-col gap-1.5"
+                        data-testid={`property-card-${prop.id}`}
+                        className={`p-3 rounded-xl border flex flex-col gap-1.5 ${
+                          owned ? 'bg-[#192620] border-[#34d399]/40' : 'bg-[#221913] border-[#e8b86d]/25'
+                        }`}
                       >
-                        <div className="flex justify-between items-start">
-                          <div>
-                            <div className="text-xs font-bold">{prop.name}</div>
-                            <div className="text-[11px] text-[#cbb092]">{prop.district}</div>
+                        <div className="flex justify-between items-start gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-[#fff6ea]">{prop.name}</div>
+                            <div className="text-[10px] text-[#cbb092]">
+                              {prop.district} · {prop.architectureStyle.toUpperCase()} · {prop.rooms.length} Rooms
+                            </div>
                           </div>
-                          <span className="text-xs font-bold text-[#fbbf24] tabular-nums">
-                            {owned ? 'OWNED' : `₹${prop.price.toLocaleString('en-IN')}`}
+                          <span className="text-xs font-bold text-[#fbbf24] tabular-nums shrink-0">
+                            {owned ? (isLeased ? 'LEASED' : 'OWNED') : `₹${prop.price.toLocaleString('en-IN')}`}
                           </span>
                         </div>
                         <p className="text-[11px] text-[#e3cba9]">{prop.description}</p>
+                        <div className="flex items-center justify-between text-[10px] text-[#99f6e4]">
+                          <span>Lease Income: +₹{prop.monthlyRentIncome}/hr</span>
+                          <span>Upkeep: ₹{prop.upkeepPerHour}/hr</span>
+                        </div>
                         {owned ? (
-                          <button
-                            type="button"
-                            onClick={() => props.onEnterProperty(prop.id)}
-                            className="py-1.5 rounded-lg bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
-                          >
-                            Enter Home Interior
-                          </button>
+                          <div className="grid grid-cols-3 gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              data-testid={`enter-prop-${prop.id}`}
+                              onClick={() => props.onEnterProperty(prop.id)}
+                              className="py-1.5 rounded-lg bg-[#0f766e] text-white text-[10px] font-bold cursor-pointer"
+                            >
+                              Enter Home
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`lease-prop-${prop.id}`}
+                              onClick={() => props.onToggleLeaseProperty?.(prop.id)}
+                              className={`py-1.5 rounded-lg text-[10px] font-bold cursor-pointer ${
+                                isLeased ? 'bg-[#1d4ed8] text-white' : 'bg-[#33251c] text-[#fde68a]'
+                              }`}
+                            >
+                              {isLeased ? 'End Lease' : 'Rent Out'}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`sell-prop-${prop.id}`}
+                              onClick={() => props.onSellProperty?.(prop.id)}
+                              className="py-1.5 rounded-lg bg-[#7f1d1d] text-[#fecaca] text-[10px] font-bold cursor-pointer"
+                            >
+                              Sell ₹{sellValue.toLocaleString('en-IN')}
+                            </button>
+                          </div>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => props.onBuyProperty(prop.id)}
-                            className="py-1.5 rounded-lg bg-[#d97706] text-[#140d08] text-xs font-bold cursor-pointer"
-                          >
-                            {prop.mode === 'rent' ? 'Rent Apartment' : 'Buy Property'}
-                          </button>
+                          <div className="flex gap-1.5 pt-1">
+                            <button
+                              type="button"
+                              data-testid={`buy-prop-${prop.id}`}
+                              onClick={() => props.onBuyProperty(prop.id)}
+                              className="flex-1 py-1.5 rounded-lg bg-[#d97706] text-[#140d08] text-xs font-bold cursor-pointer"
+                            >
+                              Buy Property · ₹{prop.price.toLocaleString('en-IN')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => props.onSetWaypoint(prop.x, prop.z, prop.name, false)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#33251c] text-[#fde68a] text-[10px] font-bold cursor-pointer"
+                            >
+                              GPS
+                            </button>
+                          </div>
                         )}
                       </div>
                     );
-                  })
-                : FURNITURE_CATALOG.map((f) => {
-                    const owned = ownedFurniture.includes(f.id);
-                    return (
-                      <div
-                        key={f.id}
-                        className="p-2.5 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex items-center justify-between"
-                      >
-                        <div>
-                          <div className="text-xs font-bold">{f.name}</div>
-                          <div className="text-[11px] text-[#cbb092] capitalize">Slot: {f.slot}</div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={owned}
-                          onClick={() => props.onBuyFurniture(f.id)}
-                          className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                            owned ? 'bg-[#2c221b] text-[#94a3b8]' : 'bg-[#d97706] text-[#140d08]'
-                          }`}
-                        >
-                          {owned ? 'Placed' : `₹${f.price}`}
-                        </button>
-                      </div>
-                    );
                   })}
+                </>
+              )}
+
+              {propTab === 'customize' && (
+                <div className="flex flex-col gap-3" data-testid="home-customize-panel">
+                  {ownedProperties.length === 0 ? (
+                    <div className="p-4 rounded-xl bg-[#221913] text-xs text-[#cbb092] text-center">
+                      Buy any house, apartment, villa, or penthouse first to paint walls and customize room layouts!
+                    </div>
+                  ) : (
+                    <>
+                      <div>
+                        <div className="text-[11px] uppercase tracking-wider text-[#d6b68d] mb-1">Select Owned Residence</div>
+                        <select
+                          value={ownedProperties.includes(selectedCustomPropId) ? selectedCustomPropId : ownedProperties[0]}
+                          onChange={(e) => setSelectedCustomPropId(e.target.value)}
+                          className="w-full px-2.5 py-2 rounded-lg bg-[#241a13] border border-[#e8b86d]/35 text-xs text-white"
+                        >
+                          {ownedProperties.map((pid) => {
+                            const p = PROPERTY_CATALOG.find((x) => x.id === pid);
+                            return (
+                              <option key={pid} value={pid}>
+                                {p?.name || pid}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+
+                      {(() => {
+                        const activePid = ownedProperties.includes(selectedCustomPropId)
+                          ? selectedCustomPropId
+                          : ownedProperties[0];
+                        const custom = megaWorld?.propertyCustomizations?.[activePid] || {
+                          wallColor: '#f6ead7',
+                          layout: 'classic' as HomeLayoutPreset,
+                          storageItems: ['Emergency Medkit', 'Spare Ammo Crate'],
+                        };
+                        return (
+                          <>
+                            <div>
+                              <div className="text-[11px] uppercase tracking-wider text-[#d6b68d] mb-1.5">
+                                Paint Interior Walls
+                              </div>
+                              <div className="grid grid-cols-3 gap-1.5">
+                                {HOME_WALL_COLOR_PRESETS.map((c) => (
+                                  <button
+                                    key={c.hex}
+                                    type="button"
+                                    onClick={() => props.onCustomizeProperty?.(activePid, { wallColor: c.hex })}
+                                    className={`p-2 rounded-lg border text-[10px] font-bold flex items-center gap-1.5 cursor-pointer ${
+                                      custom.wallColor === c.hex
+                                        ? 'border-[#fbbf24] bg-[#2f2219]'
+                                        : 'border-[#e8b86d]/20 bg-[#221913]'
+                                    }`}
+                                  >
+                                    <span
+                                      className="w-4 h-4 rounded-full border border-white/40 shrink-0"
+                                      style={{ backgroundColor: c.hex }}
+                                    />
+                                    <span className="truncate">{c.name}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div>
+                              <div className="text-[11px] uppercase tracking-wider text-[#d6b68d] mb-1.5">
+                                Room Layout &amp; Finish Theme
+                              </div>
+                              <div className="grid grid-cols-2 gap-1.5">
+                                {HOME_LAYOUT_PRESETS.map((lp) => (
+                                  <button
+                                    key={lp.id}
+                                    type="button"
+                                    onClick={() => props.onCustomizeProperty?.(activePid, { layout: lp.id })}
+                                    className={`p-2 rounded-lg border text-left cursor-pointer ${
+                                      custom.layout === lp.id
+                                        ? 'border-[#fbbf24] bg-[#2f2219]'
+                                        : 'border-[#e8b86d]/20 bg-[#221913]'
+                                    }`}
+                                  >
+                                    <div className="text-xs font-bold text-[#fff6ea]">{lp.label}</div>
+                                    <div className="text-[10px] text-[#cbb092]">{lp.description}</div>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="p-3 rounded-xl bg-[#1f1712] border border-[#e8b86d]/25">
+                              <div className="text-[11px] font-bold text-[#fbbf24] mb-1">
+                                Home Storage Stash ({(megaWorld?.homeStorage || []).length} items)
+                              </div>
+                              <div className="flex flex-wrap gap-1">
+                                {(megaWorld?.homeStorage || []).map((it: string, idx: number) => (
+                                  <span
+                                    key={idx}
+                                    className="px-2 py-0.5 rounded bg-[#2d2119] text-[10px] text-[#f5e6d3]"
+                                  >
+                                    {it}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {propTab === 'furniture' &&
+                FURNITURE_CATALOG.map((f) => {
+                  const owned = ownedFurniture.includes(f.id);
+                  return (
+                    <div
+                      key={f.id}
+                      className="p-2.5 rounded-xl bg-[#221913] border border-[#e8b86d]/25 flex items-center justify-between"
+                    >
+                      <div>
+                        <div className="text-xs font-bold">{f.name}</div>
+                        <div className="text-[11px] text-[#cbb092] capitalize">Slot: {f.slot}</div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={owned}
+                        onClick={() => props.onBuyFurniture(f.id)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                          owned ? 'bg-[#2c221b] text-[#94a3b8]' : 'bg-[#d97706] text-[#140d08]'
+                        }`}
+                      >
+                        {owned ? 'Placed' : `₹${f.price}`}
+                      </button>
+                    </div>
+                  );
+                })}
             </div>
           )}
 
@@ -2045,6 +2286,181 @@ export const SmartphoneModal: React.FC<SmartphoneModalProps> = (props) => {
                     </div>
                   ))}
               </div>
+            </div>
+          )}
+
+          {/* INTEL FILES: CLEARANCE LEVEL, 16 SECRET LOCATIONS & 12 CLASSIFIED DOCUMENTS */}
+          {openApp === 'intel' && (
+            <div className="flex flex-col gap-2.5" data-testid="phone-intel-app">
+              <div className="p-3 rounded-xl bg-[#0b1f29] border border-cyan-400/50 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[10px] uppercase tracking-wider text-cyan-300 font-bold">
+                    Security Clearance Card
+                  </div>
+                  <div className="font-display font-black text-base text-white">
+                    LEVEL {megaWorld?.clearanceLevel ?? 0} / 4
+                  </div>
+                  <div className="text-[10px] text-cyan-200/80">
+                    Discovered: {(megaWorld?.discoveredSecrets || []).length}/{SECRET_LOCATIONS.length} Sites ·{' '}
+                    {(megaWorld?.collectedDocuments || []).length}/{CLASSIFIED_DOCUMENTS.length} Files
+                  </div>
+                </div>
+                {(megaWorld?.clearanceLevel ?? 0) < 4 && (
+                  <button
+                    type="button"
+                    data-testid="upgrade-clearance-btn"
+                    onClick={() => props.onUpgradeClearance?.()}
+                    className="px-2.5 py-1.5 rounded-lg bg-cyan-500 text-stone-950 text-[10px] font-black uppercase cursor-pointer shrink-0"
+                  >
+                    Upgrade Lv.{(megaWorld?.clearanceLevel ?? 0) + 1} (₹{(((megaWorld?.clearanceLevel ?? 0) + 1) * 4500).toLocaleString('en-IN')})
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setIntelTab('sites')}
+                  className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                    intelTab === 'sites' ? 'bg-cyan-600 text-white' : 'bg-[#261c15] text-[#e8d5bd]'
+                  }`}
+                >
+                  16 Secret Sites
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIntelTab('docs')}
+                  className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                    intelTab === 'docs' ? 'bg-cyan-600 text-white' : 'bg-[#261c15] text-[#e8d5bd]'
+                  }`}
+                >
+                  Dossiers ({(megaWorld?.collectedDocuments || []).length}/{CLASSIFIED_DOCUMENTS.length})
+                </button>
+              </div>
+
+              {intelTab === 'sites' ? (
+                SECRET_LOCATIONS.map((sec) => {
+                  const found = (megaWorld?.discoveredSecrets || []).includes(sec.id);
+                  const unlocked = (megaWorld?.clearanceLevel ?? 0) >= sec.requiredClearance;
+                  return (
+                    <div
+                      key={sec.id}
+                      className="p-2.5 rounded-xl bg-[#181f26] border border-cyan-500/30 flex flex-col gap-1.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-white flex items-center gap-1.5 flex-wrap">
+                            <span>{sec.name}</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                sec.category === 'alien'
+                                  ? 'bg-cyan-500/25 text-cyan-200'
+                                  : sec.category === 'moon_fiction'
+                                    ? 'bg-amber-500/25 text-amber-200'
+                                    : 'bg-red-500/25 text-red-200'
+                              }`}
+                            >
+                              {sec.category === 'moon_fiction' ? 'Fictional Lore' : `Lv.${sec.requiredClearance}`}
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-stone-400">
+                            {sec.securityLevel} Security · {found ? 'Discovered' : 'Signal Tracked'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            props.onSetWaypoint(sec.x, sec.z + 16, sec.name, true);
+                            onClose();
+                          }}
+                          className="px-2 py-1 rounded bg-cyan-600 text-white text-[10px] font-bold cursor-pointer shrink-0"
+                        >
+                          Travel
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-stone-300">{sec.description}</p>
+                      <div className="text-[10px] text-amber-300">
+                        {unlocked
+                          ? 'Access Authorized — Approach entrance to enter underground lab'
+                          : `Requires Clearance Lv.${sec.requiredClearance} (Complete Alien/Secret Missions or upgrade card)`}
+                      </div>
+                    </div>
+                  );
+                })
+              ) : (
+                CLASSIFIED_DOCUMENTS.map((doc) => {
+                  const collected = (megaWorld?.collectedDocuments || []).includes(doc.id);
+                  return (
+                    <div
+                      key={doc.id}
+                      className={`p-3 rounded-xl border flex flex-col gap-1 ${
+                        collected ? 'bg-[#122629] border-cyan-400/45' : 'bg-[#1f1916] border-stone-700/60 opacity-75'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-amber-200">{doc.code} · {doc.title}</span>
+                        <span className="text-[9px] uppercase font-bold px-1.5 py-0.5 rounded bg-stone-800 text-cyan-300">
+                          {collected ? 'DECRYPTED' : 'ENCRYPTED'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-stone-300 leading-relaxed">
+                        {collected
+                          ? doc.body
+                          : `Visit facility (${SECRET_LOCATIONS.find((s) => s.id === doc.locationId)?.name || doc.locationId}) to decrypt this dossier.`}
+                      </p>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          )}
+
+          {/* 6 INDEPENDENT CITY GOVERNMENTS & TRANSPORT NETWORK */}
+          {openApp === 'cities' && (
+            <div className="flex flex-col gap-2.5" data-testid="phone-cities-app">
+              <div className="p-2.5 rounded-xl bg-[#1b1a2e] border border-indigo-400/40 text-xs text-indigo-100">
+                Each major city across Indrapur Pradesh runs its own municipal government, police force, emergency services &amp; local reputation.
+              </div>
+              {CITY_GOVERNMENTS.map((city) => {
+                const rep = megaWorld?.cityReputations?.[city.id] ?? 50;
+                return (
+                  <div
+                    key={city.id}
+                    className="p-3 rounded-xl bg-[#221913] border border-[#e8b86d]/30 flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-[#fff6ea]">{city.name}</div>
+                        <div className="text-[10px] text-[#cbb092]">
+                          {city.mayorName} · {city.economyTier} Economy
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          props.onSetWaypoint(city.x, city.z + 12, city.name, true);
+                          onClose();
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-bold cursor-pointer shrink-0"
+                      >
+                        Express Go
+                      </button>
+                    </div>
+                    <div className="text-[10px] text-cyan-300">
+                      Police: {city.policeForceName} ({city.policeCommissioner})
+                    </div>
+                    <div className="text-[10px] text-stone-300">
+                      Services: {city.hospitalName} · {city.fireStationName}
+                    </div>
+                    <div className="flex flex-wrap gap-1 text-[9px]">
+                      {city.hasAirport && <span className="px-1.5 py-0.5 rounded bg-sky-900 text-sky-200">Airport</span>}
+                      {city.hasRailway && <span className="px-1.5 py-0.5 rounded bg-amber-900 text-amber-200">Rail</span>}
+                      {city.hasHarbour && <span className="px-1.5 py-0.5 rounded bg-teal-900 text-teal-200">Harbour</span>}
+                      <span className="ml-auto font-bold text-[#4ade80]">Local Rep {rep}/100</span>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

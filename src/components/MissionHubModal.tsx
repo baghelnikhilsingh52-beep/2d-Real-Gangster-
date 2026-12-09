@@ -10,12 +10,26 @@ import {
   MISSION_CATALOG_200,
   MISSION_CATEGORY_META,
 } from '../game/missions200';
+import {
+  isSecretExpansionMissionUnlocked,
+  SECRET_EXPANSION_MISSIONS,
+} from '../game/megaWorld';
+
+const EXPANSION_CATEGORY_META: { id: MissionCategory; label: string; shortLabel: string; accent: string }[] = [
+  ...MISSION_CATEGORY_META,
+  { id: 'alien_mystery', label: 'Alien Research Campaign (7)', shortLabel: 'Alien Mystery', accent: '#06b6d4' },
+  { id: 'moon_conspiracy_fiction', label: 'Project Chandra (Fictional)', shortLabel: 'Moon Mystery', accent: '#f59e0b' },
+  { id: 'secret_ops', label: 'Classified Secret Ops', shortLabel: 'Secret Ops', accent: '#dc2626' },
+];
+
+const ALL_MISSIONS = [...MISSION_CATALOG_200, ...SECRET_EXPANSION_MISSIONS];
 
 interface MissionHubModalProps {
   activeMission: ActiveMissionState | null;
   activeMissionDistMeters?: number;
   completedMissionIds: string[];
   missionHistory: CompletedMissionRecord[];
+  clearanceLevel?: number;
   onStartMission: (missionId: string) => void;
   onCancelMission: () => void;
   onClose: () => void;
@@ -42,6 +56,7 @@ export const MissionHubModal: React.FC<MissionHubModalProps> = ({
   activeMissionDistMeters,
   completedMissionIds,
   missionHistory,
+  clearanceLevel = 1,
   onStartMission,
   onCancelMission,
   onClose,
@@ -55,7 +70,7 @@ export const MissionHubModal: React.FC<MissionHubModalProps> = ({
 
   const titleById = useMemo(() => {
     const map = new Map<string, string>();
-    for (const m of MISSION_CATALOG_200) map.set(m.id, m.title);
+    for (const m of ALL_MISSIONS) map.set(m.id, m.title);
     return map;
   }, []);
 
@@ -71,25 +86,35 @@ export const MissionHubModal: React.FC<MissionHubModalProps> = ({
       rescue_emergency: { done: 0, total: 0 },
       social_development: { done: 0, total: 0 },
       space_exploration: { done: 0, total: 0 },
+      alien_mystery: { done: 0, total: 0 },
+      moon_conspiracy_fiction: { done: 0, total: 0 },
+      secret_ops: { done: 0, total: 0 },
     };
-    for (const m of MISSION_CATALOG_200) {
+    for (const m of ALL_MISSIONS) {
       const cat = m.category || 'main_story';
-      counts[cat].total += 1;
-      if (completedSet.has(m.id)) counts[cat].done += 1;
+      if (counts[cat]) {
+        counts[cat].total += 1;
+        if (completedSet.has(m.id)) counts[cat].done += 1;
+      }
     }
     return counts;
   }, [completedSet]);
 
+  const checkUnlocked = (m: (typeof ALL_MISSIONS)[number]): boolean =>
+    m.category === 'alien_mystery' || m.category === 'moon_conspiracy_fiction' || m.category === 'secret_ops'
+      ? isSecretExpansionMissionUnlocked(m, completedMissionIds, clearanceLevel).unlocked
+      : isMissionUnlocked(m, completedMissionIds);
+
   const filteredMissions = useMemo(() => {
     if (selectedTab === 'history') return [];
     const q = searchQuery.trim().toLowerCase();
-    return MISSION_CATALOG_200.filter((m) => {
+    return ALL_MISSIONS.filter((m) => {
       const cat = m.category || 'main_story';
       const diff = m.difficulty || 'Medium';
       if (selectedTab !== 'all' && cat !== selectedTab) return false;
       if (difficultyFilter !== 'all' && diff !== difficultyFilter) return false;
       const done = completedSet.has(m.id);
-      const unlocked = isMissionUnlocked(m, completedMissionIds);
+      const unlocked = checkUnlocked(m);
       if (statusFilter === 'completed' && !done) return false;
       if (statusFilter === 'available' && (done || !unlocked)) return false;
       if (statusFilter === 'locked' && unlocked) return false;
@@ -99,15 +124,15 @@ export const MissionHubModal: React.FC<MissionHubModalProps> = ({
       }
       return true;
     });
-  }, [selectedTab, searchQuery, statusFilter, difficultyFilter, completedSet, completedMissionIds]);
+  }, [selectedTab, searchQuery, statusFilter, difficultyFilter, completedSet, completedMissionIds, clearanceLevel]);
 
   const activeDef = useMemo(
-    () => (activeMission ? MISSION_CATALOG_200.find((m) => m.id === activeMission.missionId) || null : null),
+    () => (activeMission ? ALL_MISSIONS.find((m) => m.id === activeMission.missionId) || null : null),
     [activeMission]
   );
 
   const totalCompleted = completedSet.size;
-  const totalCount = MISSION_CATALOG_200.length;
+  const totalCount = ALL_MISSIONS.length;
   const pct = Math.round((totalCompleted / Math.max(1, totalCount)) * 100);
 
   return (
@@ -242,7 +267,7 @@ export const MissionHubModal: React.FC<MissionHubModalProps> = ({
             All ({totalCount})
           </button>
 
-          {MISSION_CATEGORY_META.map((cat) => {
+          {EXPANSION_CATEGORY_META.map((cat) => {
             const p = categoryProgress[cat.id];
             const active = selectedTab === cat.id;
             return (
@@ -346,7 +371,7 @@ export const MissionHubModal: React.FC<MissionHubModalProps> = ({
             ) : (
               <div className="flex flex-col gap-2">
                 {missionHistory.map((rec, i) => {
-                  const meta = MISSION_CATEGORY_META.find((c) => c.id === rec.category);
+                  const meta = EXPANSION_CATEGORY_META.find((c) => c.id === rec.category);
                   return (
                     <div
                       key={`${rec.missionId}-${i}`}
@@ -388,11 +413,11 @@ export const MissionHubModal: React.FC<MissionHubModalProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {filteredMissions.map((m, idx) => {
                 const done = completedSet.has(m.id);
-                const unlocked = isMissionUnlocked(m, completedMissionIds);
+                const unlocked = checkUnlocked(m);
                 const isActive = activeMission?.missionId === m.id;
                 const cat = m.category || 'main_story';
                 const diff: MissionDifficulty = m.difficulty || 'Medium';
-                const catMeta = MISSION_CATEGORY_META.find((c) => c.id === cat);
+                const catMeta = EXPANSION_CATEGORY_META.find((c) => c.id === cat);
                 const prereqTitle = m.unlockAfterId ? titleById.get(m.unlockAfterId) : null;
                 const displayNum = m.number ?? idx + 1;
 

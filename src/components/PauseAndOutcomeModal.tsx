@@ -19,6 +19,7 @@ interface PauseModalProps {
   onSaveGame: () => void;
   onTriggerPoliceDrill: () => void;
   onRebuildCity?: () => void;
+  onOpenQaDiagnostics?: () => void;
   onQuitToTitle: () => void;
 }
 
@@ -39,6 +40,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onSaveGame,
   onTriggerPoliceDrill,
   onRebuildCity,
+  onOpenQaDiagnostics,
   onQuitToTitle,
 }) => {
   return (
@@ -184,6 +186,15 @@ export const PauseModal: React.FC<PauseModalProps> = ({
               Title Screen
             </button>
           </div>
+          {onOpenQaDiagnostics && (
+            <button
+              type="button"
+              onClick={onOpenQaDiagnostics}
+              className="w-full py-2 rounded-xl bg-[#132030] hover:bg-[#1b2e44] border border-sky-400/40 text-xs font-semibold uppercase tracking-wider text-sky-300 cursor-pointer"
+            >
+              Engine QA Diagnostics [F9]
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -4185,6 +4185,9 @@ export function getMissionCategoryCounts(
     rescue_emergency: 0,
     social_development: 0,
     space_exploration: 0,
+    alien_mystery: 0,
+    moon_conspiracy_fiction: 0,
+    secret_ops: 0,
   };
   for (let i = 0; i < missions.length; i++) {
     const cat = missions[i].category;

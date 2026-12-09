@@ -258,7 +258,8 @@ test('applyBankTransaction, police search/decay, companion tiers, and backward-c
   save.cash = 9876;
   const restored = deserializeSaveData(serializeSaveData(save));
   assert.equal(restored.cash, 9876);
-  assert.equal(restored.version, 6);
+  assert.equal(restored.version, 7);
+  assert.ok(restored.megaWorld && Array.isArray(restored.megaWorld.discoveredDistricts));
   assert.ok(restored.weapons.length >= 4);
   assert.ok(Array.isArray(restored.completedMissionIds));
   assert.ok(Array.isArray(restored.missionHistory));
@@ -420,55 +421,60 @@ test('climbable Vindhya Mountain reaches 62m peak with smooth trail & climbing s
   assert.ok(midSlope.speedMultiplier >= 0.5 && midSlope.speedMultiplier < 1.0, 'Climbing applies steady upward grip speed without blocking');
 });
 
-test('continuous ocean surrounds all four sides of mainland and defines 5 interconnected ocean regions & 9 visitable islands', () => {
-  // All 4 cardinal sides outside mainland coastline are deep navigable ocean
-  assert.ok(getWaterDepthAt(0, -720) > 6, 'Northern Ocean surrounds north coast');
-  assert.ok(getWaterDepthAt(0, 720) > 6, 'Southern Ocean surrounds south coast');
-  assert.ok(getWaterDepthAt(720, 0) > 6, 'Eastern Ocean surrounds east coast');
-  assert.ok(getWaterDepthAt(-720, 0) > 6, 'Western Ocean surrounds west coast');
+test('continuous ocean surrounds all four sides of 10x mainland and defines 5 interconnected 5x ocean regions & 13 visitable islands', () => {
+  // All 4 cardinal sides outside expanded 1765m mainland coastline are deep navigable ocean
+  assert.ok(getWaterDepthAt(0, -2100) > 6, 'Northern Ocean surrounds north coast');
+  assert.ok(getWaterDepthAt(0, 2100) > 6, 'Southern Ocean surrounds south coast');
+  assert.ok(getWaterDepthAt(2100, 0) > 6, 'Eastern Ocean surrounds east coast');
+  assert.ok(getWaterDepthAt(-2100, 0) > 6, 'Western Ocean surrounds west coast');
 
   // All 5 Ocean Regions identified cleanly
   assert.equal(OCEAN_REGIONS.length, 5);
-  assert.equal(getOceanRegionAt(0, -900).id, 'northern_ocean');
-  assert.equal(getOceanRegionAt(0, 900).id, 'southern_ocean');
-  assert.equal(getOceanRegionAt(900, 0).id, 'eastern_ocean');
-  assert.equal(getOceanRegionAt(-900, 0).id, 'western_ocean');
-  assert.equal(getOceanRegionAt(1020, 980).id, 'central_ocean');
+  assert.equal(getOceanRegionAt(0, -2400).id, 'northern_ocean');
+  assert.equal(getOceanRegionAt(0, 2400).id, 'southern_ocean');
+  assert.equal(getOceanRegionAt(2400, 0).id, 'eastern_ocean');
+  assert.equal(getOceanRegionAt(-2400, 0).id, 'western_ocean');
+  assert.equal(getOceanRegionAt(2980, 2880).id, 'central_ocean');
 
   // Every island in all 5 regions has dry playable ground & port
-  assert.equal(ISLAND_DEFS.length, 9);
+  assert.equal(ISLAND_DEFS.length, 13);
   for (const isl of ISLAND_DEFS) {
     assert.ok(groundHeightAt(isl.x, isl.z) > 1.5, `${isl.name} has solid dry land`);
     assert.equal(getIslandAt(isl.x, isl.z)?.id, isl.id);
   }
   // Sahyadri Peak Island has a climbable island mountain peak (>40m)
-  assert.ok(groundHeightAt(-1060 - 180 * 0.14, -140 - 180 * 0.24) > 40, 'Sahyadri Peak Island has 48m climbable peak');
+  const sahyadri = ISLAND_DEFS.find((i) => i.id === 'isl_sahyadri_peak')!;
+  assert.ok(
+    groundHeightAt(sahyadri.x - sahyadri.radius * 0.14, sahyadri.z - sahyadri.radius * 0.24) > 40,
+    'Sahyadri Peak Island has >40m climbable peak'
+  );
   // Mahasagar Grand Island bridge spans its harbour channel cleanly
-  assert.ok(groundHeightAt(1020, 980 + 78) >= 4.0, 'Mahasagar Grand Island bridge deck is solid');
-  assert.ok(PORT_DEFS.length >= 13 && SHIPPING_ROUTES.length >= 10);
+  const mahasagar = ISLAND_DEFS.find((i) => i.id === 'isl_mahasagar_grand')!;
+  assert.ok(groundHeightAt(mahasagar.x, mahasagar.z + 120) >= 4.0, 'Mahasagar Grand Island bridge deck is solid');
+  assert.ok(PORT_DEFS.length >= 17 && SHIPPING_ROUTES.length >= 14);
 });
 
 test('stepBoatPhysics floats on waves, steers/accelerates across ocean, and stops cleanly at beaches', () => {
-  const wave = getOceanWaveHeight(750, 750, 2.5);
+  const wave = getOceanWaveHeight(2250, 2250, 2.5);
   assert.ok(Math.abs(wave) <= 1.2, 'Ocean wave height stays realistic');
 
-  let boat = { x: 680, y: WATER_SURFACE_Y, z: 40, yaw: Math.PI * 0.5, pitch: 0, roll: 0, speed: 0, groundedShore: false };
+  let boat = { x: 2200, y: WATER_SURFACE_Y, z: 100, yaw: Math.PI * 0.5, pitch: 0, roll: 0, speed: 0, groundedShore: false };
   const specs = { maxSpeed: 36, acceleration: 20, handling: 2.2 };
   for (let i = 0; i < 20; i++) {
     boat = stepBoatPhysics(boat, { throttle: 1, brake: 0, steer: 0.2, handbrake: false }, specs, i * 0.05, 0.05);
   }
   assert.ok(boat.speed > 10, 'Boat accelerates smoothly across open ocean');
-  assert.ok(boat.x > 690, 'Boat sails eastward toward Eastern Ocean islands');
+  assert.ok(boat.x > 2210, 'Boat sails eastward toward Eastern Ocean islands');
   assert.ok(Math.abs(boat.y - WATER_SURFACE_Y) < 1.0, 'Boat floats cleanly at ocean surface');
 
-  // Driving directly toward mainland beach stops cleanly at shore without sailing onto land
-  let shoreBoat = { x: 562, y: WATER_SURFACE_Y, z: 0, yaw: -Math.PI * 0.5, pitch: 0, roll: 0, speed: 12, groundedShore: false };
+  // Driving directly toward expanded mainland beach stops cleanly at shore without sailing onto land
+  let shoreBoat = { x: 1785, y: WATER_SURFACE_Y, z: 0, yaw: -Math.PI * 0.5, pitch: 0, roll: 0, speed: 12, groundedShore: false };
   for (let i = 0; i < 30; i++) {
     shoreBoat = stepBoatPhysics(shoreBoat, { throttle: 1, brake: 0, steer: 0, handbrake: false }, specs, i * 0.05, 0.05);
   }
-  assert.ok(shoreBoat.x > 528, 'Boat cannot sail up onto dry mainland city');
-  assert.ok(OCEAN_WORLD_LIMIT >= 1500, 'Defined ocean playable boundary exists');
-  assert.ok(getNearestPort(60, 558, 30)?.port.id === 'port_main_south');
+  assert.ok(shoreBoat.x > 1705, 'Boat cannot sail up onto dry mainland city');
+  assert.ok(OCEAN_WORLD_LIMIT >= 4500, 'Defined 5x expanded ocean playable boundary exists');
+  assert.ok(getNearestPort(180, 1720, 35)?.port.id === 'port_main_south');
 });
 
 test('analytic 2-bone IK solver and foot-slope grounding stay finite and bend naturally on mountain slopes', () => {

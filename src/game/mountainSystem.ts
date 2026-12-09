@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { TreeCollider } from './types';
+import { RockCollider, TreeCollider } from './types';
 import {
   VINDHYA_PEAK_CENTER,
   VINDHYA_PEAK_HEIGHT,
@@ -23,6 +23,7 @@ interface MountainWildlifeActor {
 export class MountainExplorationSystem {
   public readonly group = new THREE.Group();
   public readonly mountainTrees: TreeCollider[] = [];
+  public readonly mountainRocks: RockCollider[] = [];
   private wildlife: MountainWildlifeActor[] = [];
 
   constructor() {
@@ -42,9 +43,10 @@ export class MountainExplorationSystem {
 
     const pos = geo.attributes.position;
     const colors = new Float32Array(pos.count * 3);
-    const cLow = new THREE.Color('#4d6b38'); // lush alpine pine slope
-    const cMid = new THREE.Color('#78716c'); // granite rock face
-    const cHigh = new THREE.Color('#cbd5e1'); // crisp mist-kissed summit stone
+    const cLow = new THREE.Color('#4d6b38'); // lush alpine pine & grass slope
+    const cMid = new THREE.Color('#6b635b'); // weathered basalt & granite rock face
+    const cHigh = new THREE.Color('#94a3b8'); // high crag ridge stone
+    const cSnow = new THREE.Color('#f1f5f9'); // crisp snow-dusted summit cap
     const cTrail = new THREE.Color('#b08d63'); // dirt/stone hiking trail
     const tmp = new THREE.Color();
 
@@ -54,18 +56,20 @@ export class MountainExplorationSystem {
       const wx = VINDHYA_PEAK_CENTER.x + lx;
       const wz = VINDHYA_PEAK_CENTER.z + lz;
       const h = terrainBedHeightAt(wx, wz);
-      // Slight +0.06 vertical offset only where elevated so zero Z-fighting with base terrain
+      // Slight +0.08 vertical offset only where elevated so zero Z-fighting with base terrain
       const dist = Math.hypot(lx, lz);
       const fade = Math.max(0, Math.min(1, (VINDHYA_PEAK_CENTER.radius - dist) / 14));
-      pos.setY(i, h > 0.35 ? h + 0.06 * fade : h - 0.12);
+      pos.setY(i, h > 0.35 ? h + 0.08 * fade : h - 0.18);
 
-      // Compute vertex biome tint by elevation & trail proximity
+      // Compute vertex biome tint by elevation (grass -> rock -> ridge -> alpine snow cap)
       if (h < 16) {
-        tmp.copy(cLow).lerp(cMid, Math.max(0, (h - 6) / 10));
-      } else if (h < 44) {
-        tmp.copy(cMid).lerp(cHigh, Math.max(0, (h - 26) / 20));
+        tmp.copy(cLow).lerp(cMid, Math.max(0, (h - 5) / 11));
+      } else if (h < 38) {
+        tmp.copy(cMid).lerp(cHigh, Math.max(0, (h - 16) / 22));
+      } else if (h < 52) {
+        tmp.copy(cHigh).lerp(cSnow, Math.max(0, (h - 40) / 12));
       } else {
-        tmp.copy(cHigh);
+        tmp.copy(cSnow);
       }
 
       // Highlight the winding hiking trail corridor
@@ -182,7 +186,7 @@ export class MountainExplorationSystem {
     const goldMat = new THREE.MeshStandardMaterial({ color: '#f59e0b', roughness: 0.25, metalness: 0.78 });
 
     const deck = new THREE.Mesh(new THREE.CylinderGeometry(8.8, 9.8, 0.75, 16), stoneMat);
-    deck.position.set(sx, sy + 0.1, sz);
+    deck.position.set(sx, sy + 0.06, sz);
     deck.receiveShadow = true;
     this.group.add(deck);
 
@@ -283,21 +287,41 @@ export class MountainExplorationSystem {
     cones.computeBoundingSphere();
     this.group.add(trunks, cones);
 
-    // Dramatic Rocky Outcrops & Cliffs on the upper slopes
+    // Dramatic Rocky Outcrops & Cliffs on the upper slopes with solid 3D rock colliders!
     const rockGeo = new THREE.DodecahedronGeometry(2.6, 0);
-    const rocks = new THREE.InstancedMesh(rockGeo, rockMat, 36);
-    for (let i = 0; i < 36; i++) {
-      const a = (i / 36) * Math.PI * 2 + 0.25;
-      const r = 20 + (i % 5) * 19;
+    const rockPlacements: { x: number; y: number; z: number; sx: number; sy: number; sz: number; idx: number }[] = [];
+    for (let i = 0; i < 42; i++) {
+      const a = (i / 42) * Math.PI * 2 + 0.25;
+      const r = 22 + (i % 5) * 20;
       const rx = VINDHYA_PEAK_CENTER.x + Math.cos(a) * r;
       const rz = VINDHYA_PEAK_CENTER.z + Math.sin(a) * r;
+      // Keep paved observatory access road & summit platform clear of boulders
+      if (Math.abs(rx) < 13.5 && rz > -398) continue;
+      if (Math.hypot(rx - VINDHYA_SUMMIT_POS.x, rz - VINDHYA_SUMMIT_POS.z) < 16) continue;
       const ry = groundHeightAt(rx, rz);
-      dummy.position.set(rx, ry + 0.6, rz);
-      dummy.scale.set(1.1 + (i % 3) * 0.4, 0.7 + (i % 2) * 0.45, 1.0 + (i % 4) * 0.3);
-      dummy.rotation.set(i * 0.3, i * 0.8, 0);
-      dummy.updateMatrix();
-      rocks.setMatrixAt(i, dummy.matrix);
+      const sx = 1.1 + (i % 3) * 0.38;
+      const sy = 0.78 + (i % 2) * 0.42;
+      const sz = 1.0 + (i % 4) * 0.28;
+      rockPlacements.push({ x: rx, y: ry, z: rz, sx, sy, sz, idx: i });
+      this.mountainRocks.push({
+        id: `mtn_rock_${rockPlacements.length}`,
+        x: rx,
+        y: ry,
+        z: rz,
+        radius: 2.25 * Math.max(sx, sz) * 0.85,
+        height: 2.6 * sy + 0.9,
+        chunkKey: getChunkKey(rx, rz, WORLD_CHUNK_SIZE),
+      });
     }
+
+    const rocks = new THREE.InstancedMesh(rockGeo, rockMat, rockPlacements.length);
+    rockPlacements.forEach((rp, idx) => {
+      dummy.position.set(rp.x, rp.y + 0.65, rp.z);
+      dummy.scale.set(rp.sx, rp.sy, rp.sz);
+      dummy.rotation.set(rp.idx * 0.3, rp.idx * 0.8, 0);
+      dummy.updateMatrix();
+      rocks.setMatrixAt(idx, dummy.matrix);
+    });
     rocks.instanceMatrix.needsUpdate = true;
     rocks.computeBoundingSphere();
     this.group.add(rocks);

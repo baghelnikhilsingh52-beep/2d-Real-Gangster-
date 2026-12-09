@@ -1,12 +1,14 @@
 import {
   BankTransaction,
   ColliderAABB,
+  CollisionLayer,
   CompanionState,
   DistrictTerritoryState,
   IslandDef,
   OceanRegionId,
   PersistentSaveData,
   PortDef,
+  RockCollider,
   TreeCollider,
   WeatherType,
 } from './types';
@@ -32,6 +34,7 @@ import {
   WORLD_CHUNK_SIZE,
   WORLD_RADIUS,
 } from './worldData';
+import { getMegaDistrictAt } from './megaWorld';
 
 export interface SkyLightingState {
   sunElevation: number;
@@ -219,11 +222,11 @@ export function isOnRiverBridge(x: number, z: number): boolean {
  * Checks whether (x, z) lies on the Mahasagar Grand Island Harbour Bridge (Central Ocean).
  */
 export function isOnIslandBridge(x: number, z: number): boolean {
-  const grand = ISLAND_DEFS[8]; // isl_mahasagar_grand at (1020, 980)
+  const grand = ISLAND_DEFS.find((isl) => isl.id === 'isl_mahasagar_grand');
   if (!grand) return false;
   const lx = x - grand.x;
   const lz = z - grand.z;
-  return Math.abs(lx) <= 22 && Math.abs(lz - 78) <= 9.5;
+  return Math.abs(lx) <= 28 && Math.abs(lz - 120) <= 12;
 }
 
 /**
@@ -248,8 +251,44 @@ export function terrainBedHeightAt(x: number, z: number): number {
 
     let baseH = 0;
 
-    // Narmada River channel running North-South through East Indrapur (flows out into North & South Oceans!)
-    if (x > RIVER_MIN_X && x < RIVER_MAX_X) {
+    // Evaluate Vindhya Climbable Mountain Range first so the river channel NEVER carves through mountain rock!
+    const mtnDist = Math.hypot(x - VINDHYA_PEAK_CENTER.x, z - VINDHYA_PEAK_CENTER.z);
+    let mtnH = 0;
+    if (mtnDist < VINDHYA_PEAK_CENTER.radius) {
+      const norm = 1 - mtnDist / VINDHYA_PEAK_CENTER.radius;
+      const smoothPeak = norm * norm * (3 - 2 * norm);
+      mtnH =
+        smoothPeak * VINDHYA_PEAK_HEIGHT +
+        Math.sin(x * 0.052) * Math.cos(z * 0.052) * 2.4 * norm * (1 - norm * 0.65);
+
+      // Flat scenic summit viewpoint plateau matching the 9m stone pavilion deck top (zero foot sinking!)
+      if (mtnDist <= 9.2) {
+        mtnH = VINDHYA_PEAK_HEIGHT + 0.45;
+      } else if (mtnDist < 16.5) {
+        const pBlend = 1 - (mtnDist - 9.2) / 7.3;
+        mtnH = lerpNum(mtnH, VINDHYA_PEAK_HEIGHT + 0.45, pBlend * pBlend * (3 - 2 * pBlend));
+      }
+
+      // Smooth flat Observatory plateau at (0, -378) so cars & players can park & admire the view
+      const obsDist = Math.hypot(x - 0, z - -378);
+      if (obsDist < 24) {
+        const oBlend = Math.min(1, Math.max(0, (24 - obsDist) / 8));
+        mtnH = lerpNum(mtnH, 14.5, oBlend);
+      }
+
+      // Gentle drivable mountain access road corridor from z = -305 up to Observatory (-378)
+      if (Math.abs(x) < 11 && z <= -305 && z >= -378) {
+        const roadT = Math.max(0, Math.min(1, (-305 - z) / 73));
+        const roadY = roadT * 14.5;
+        const sideBlend = Math.max(0, 1 - Math.abs(x) / 11);
+        mtnH = lerpNum(mtnH, roadY, sideBlend * 0.85);
+      }
+    }
+
+    if (mtnH > 0.45) {
+      baseH = mtnH;
+    } else if (x > RIVER_MIN_X && x < RIVER_MAX_X && mtnDist >= VINDHYA_PEAK_CENTER.radius - 6) {
+      // Narmada River channel running North-South through East Indrapur (outside Vindhya massif!)
       const bankWidth = 6.5;
       const distFromLeft = x - RIVER_MIN_X;
       const distFromRight = RIVER_MAX_X - x;
@@ -262,38 +301,7 @@ export function terrainBedHeightAt(x: number, z: number): number {
         const t = Math.min(1, (SATPURA_LAKE_CENTER.radius - lakeDist) / 14);
         baseH = -4.2 * t;
       } else {
-        // Vindhya Climbable Mountain Range (62m Summit Peak + Vehicle-Accessible Observatory Road + Alpine Slopes)
-        const mtnDist = Math.hypot(x - VINDHYA_PEAK_CENTER.x, z - VINDHYA_PEAK_CENTER.z);
-        if (mtnDist < VINDHYA_PEAK_CENTER.radius) {
-          const norm = 1 - mtnDist / VINDHYA_PEAK_CENTER.radius;
-          const smoothPeak = norm * norm * (3 - 2 * norm);
-          let mtnH =
-            smoothPeak * VINDHYA_PEAK_HEIGHT +
-            Math.sin(x * 0.052) * Math.cos(z * 0.052) * 2.4 * norm * (1 - norm * 0.65);
-
-          // Flat scenic summit viewpoint plateau right at the 62m peak
-          if (mtnDist < 12) {
-            const pBlend = 1 - mtnDist / 12;
-            mtnH = lerpNum(mtnH, VINDHYA_PEAK_HEIGHT, pBlend * pBlend);
-          }
-
-          // Smooth flat Observatory plateau at (0, -378) so cars & players can park & admire the view
-          const obsDist = Math.hypot(x - 0, z - -378);
-          if (obsDist < 24) {
-            const oBlend = Math.min(1, Math.max(0, (24 - obsDist) / 8));
-            mtnH = lerpNum(mtnH, 14.5, oBlend);
-          }
-
-          // Gentle drivable mountain access road corridor from z = -305 up to Observatory (-378)
-          if (Math.abs(x) < 11 && z <= -305 && z >= -378) {
-            const roadT = Math.max(0, Math.min(1, (-305 - z) / 73));
-            const roadY = roadT * 14.5;
-            const sideBlend = Math.max(0, 1 - Math.abs(x) / 11);
-            mtnH = lerpNum(mtnH, roadY, sideBlend * 0.85);
-          }
-
-          baseH = mtnH;
-        }
+        baseH = mtnH;
       }
     }
 
@@ -449,7 +457,7 @@ export function getOceanRegionAt(x: number, z: number): { id: OceanRegionId; nam
     return { id: 'mainland', name: 'Indrapur Pradesh Mainland' };
   }
   // Region 5: Central Ocean Grand Archipelago (SE quadrant)
-  if (x > 460 && z > 460) {
+  if (x > 1650 && z > 1650) {
     return { id: 'central_ocean', name: 'Central Ocean' };
   }
   // Cardinal ocean quadrants
@@ -890,38 +898,50 @@ export function getMultiFloorInteriorHeight(
   localX: number,
   localZ: number,
   currentY: number
-): { floorY: number; floorNumber: 1 | 2 | 3; onRooftop: boolean; offLedge: boolean } {
+): { floorY: number; ceilingY: number; floorNumber: 1 | 2 | 3; onRooftop: boolean; offLedge: boolean } {
   // Off the exterior rooftop ledge (south/east/west drop zone outside the 20x18m building footprint)
   if (Math.abs(localX) > 10.2 || localZ > 9.2 || localZ < -9.2) {
-    return { floorY: 0, floorNumber: 1, onRooftop: false, offLedge: true };
+    return { floorY: 0, ceilingY: 999, floorNumber: 1, onRooftop: false, offLedge: true };
   }
 
   // Staircase 1 -> 2 (East stairwell: ascending as localZ goes from +2.5 toward -6.5)
   if (localX >= 6.0 && localX <= 9.6 && localZ >= -6.8 && localZ <= 2.8 && currentY < 5.2) {
     const t = Math.max(0, Math.min(1, (2.5 - localZ) / 9.0));
     const stairY = t * 4.2;
-    return { floorY: stairY, floorNumber: stairY > 2.2 ? 2 : 1, onRooftop: false, offLedge: false };
+    return {
+      floorY: stairY,
+      ceilingY: 8.15,
+      floorNumber: stairY > 2.2 ? 2 : 1,
+      onRooftop: false,
+      offLedge: false,
+    };
   }
 
   // Staircase 2 -> 3 (West stairwell: ascending from Floor 2 (4.2) to Rooftop (8.4) as localZ goes from +2.5 toward -6.5)
   if (localX >= -9.6 && localX <= -6.0 && localZ >= -6.8 && localZ <= 2.8 && currentY >= 3.0) {
     const t = Math.max(0, Math.min(1, (2.5 - localZ) / 9.0));
     const stairY = 4.2 + t * 4.2;
-    return { floorY: stairY, floorNumber: stairY > 6.8 ? 3 : 2, onRooftop: stairY >= 8.1, offLedge: false };
+    return {
+      floorY: stairY,
+      ceilingY: 999,
+      floorNumber: stairY > 6.8 ? 3 : 2,
+      onRooftop: stairY >= 8.1,
+      offLedge: false,
+    };
   }
 
-  // Rooftop sky deck
+  // Rooftop sky deck (open air above)
   if (currentY >= 7.2) {
-    return { floorY: 8.4, floorNumber: 3, onRooftop: true, offLedge: false };
+    return { floorY: 8.4, ceilingY: 999, floorNumber: 3, onRooftop: true, offLedge: false };
   }
 
-  // Floor 2 deck (with central atrium opening at |localX| < 2.2 && localZ in [-1.5..2.5] except walkways)
+  // Floor 2 deck
   if (currentY >= 3.2) {
-    return { floorY: 4.2, floorNumber: 2, onRooftop: false, offLedge: false };
+    return { floorY: 4.2, ceilingY: 8.15, floorNumber: 2, onRooftop: false, offLedge: false };
   }
 
   // Ground Floor
-  return { floorY: 0, floorNumber: 1, onRooftop: false, offLedge: false };
+  return { floorY: 0, ceilingY: 3.95, floorNumber: 1, onRooftop: false, offLedge: false };
 }
 
 /**
@@ -1547,12 +1567,22 @@ export function getDistrictAt(x: number, z: number): string {
     return reg.name;
   }
   if (dist >= MAINLAND_COAST_START) {
-    const nearPort = getNearestPort(x, z, 75);
+    const nearPort = getNearestPort(x, z, 95);
     if (nearPort) return nearPort.port.name;
     return 'Indrapur Coastline & Beaches';
   }
 
-  // 5x Expanded State Outer Regions
+  // v7 10X Expanded Outer Metropolitan Districts (r > 520m)
+  if (dist > 520) {
+    const mega = getMegaDistrictAt(x, z);
+    if (mega) return mega.name;
+    if (x >= RIVER_MIN_X && x <= RIVER_MAX_X) return 'Narmada River Corridor';
+    if (z < -600) return 'Northern Metro Expressway';
+    if (z > 600) return 'Southern Coastal Boulevard';
+    return x > 0 ? 'Eastern Metro Ring' : 'Western Heritage Ring';
+  }
+
+  // Preserved Core Indrapur & 5x State Inner Regions (r <= 520m)
   if (isInsideRestrictedZone(x, z)) return 'Garuda Restricted Base';
   if (x > 290 && z > 120) return 'ISRA Vikram Spaceport';
   if (x > 250 && z < -200) return 'Sanchi Hill Town';
@@ -1609,10 +1639,12 @@ export function deserializeSaveData(raw: string | null): PersistentSaveData {
     }
     const fallbackWorldSim = fallback.worldSim!;
     const parsedWorldSim = parsed.worldSim;
+    const fallbackMega = fallback.megaWorld!;
+    const parsedMega = parsed.megaWorld;
     return {
       ...fallback,
       ...parsed,
-      version: 6,
+      version: 7,
       cash: Number.isFinite(parsed.cash) ? Math.max(0, Math.round(parsed.cash)) : fallback.cash,
       bankBalance: Number.isFinite(parsed.bankBalance ?? NaN)
         ? Math.max(0, Math.round(parsed.bankBalance!))
@@ -1709,8 +1741,338 @@ export function deserializeSaveData(raw: string | null): PersistentSaveData {
             activePolicies: Array.isArray(parsedWorldSim.activePolicies) ? parsedWorldSim.activePolicies : [],
           }
         : fallbackWorldSim,
+      megaWorld: parsedMega
+        ? {
+            ...fallbackMega,
+            ...parsedMega,
+            clearanceLevel:
+              parsedMega.clearanceLevel === 0 ||
+              parsedMega.clearanceLevel === 1 ||
+              parsedMega.clearanceLevel === 2 ||
+              parsedMega.clearanceLevel === 3 ||
+              parsedMega.clearanceLevel === 4
+                ? parsedMega.clearanceLevel
+                : fallbackMega.clearanceLevel,
+            discoveredSecrets: Array.isArray(parsedMega.discoveredSecrets) ? parsedMega.discoveredSecrets : [],
+            discoveredDistricts: Array.isArray(parsedMega.discoveredDistricts)
+              ? parsedMega.discoveredDistricts
+              : fallbackMega.discoveredDistricts,
+            collectedDocuments: Array.isArray(parsedMega.collectedDocuments) ? parsedMega.collectedDocuments : [],
+            leasedProperties: Array.isArray(parsedMega.leasedProperties) ? parsedMega.leasedProperties : [],
+            propertyCustomizations: {
+              ...fallbackMega.propertyCustomizations,
+              ...(parsedMega.propertyCustomizations || {}),
+            },
+            cityReputations: {
+              ...fallbackMega.cityReputations,
+              ...(parsedMega.cityReputations || {}),
+            },
+            homeStorage: Array.isArray(parsedMega.homeStorage) ? parsedMega.homeStorage : fallbackMega.homeStorage,
+          }
+        : fallbackMega,
     };
   } catch {
     return fallback;
   }
+}
+
+// ---- Phase 2, 6, 7, 10: Unified Collision Matrix, Rock/Mountain Vehicle Physics, Suspension & Integrity ----
+
+export const COLLISION_MASK: Record<CollisionLayer, number> = {
+  [CollisionLayer.PLAYER]:
+    CollisionLayer.BUILDING |
+    CollisionLayer.TREE |
+    CollisionLayer.ROCK |
+    CollisionLayer.VEHICLE |
+    CollisionLayer.NPC |
+    CollisionLayer.FURNITURE |
+    CollisionLayer.INTERIOR_WALL |
+    CollisionLayer.TERRAIN,
+  [CollisionLayer.VEHICLE]:
+    CollisionLayer.BUILDING |
+    CollisionLayer.TREE |
+    CollisionLayer.ROCK |
+    CollisionLayer.VEHICLE |
+    CollisionLayer.TERRAIN,
+  [CollisionLayer.NPC]:
+    CollisionLayer.BUILDING |
+    CollisionLayer.TREE |
+    CollisionLayer.ROCK |
+    CollisionLayer.VEHICLE |
+    CollisionLayer.TERRAIN,
+  [CollisionLayer.BUILDING]: CollisionLayer.PLAYER | CollisionLayer.VEHICLE | CollisionLayer.NPC,
+  [CollisionLayer.TREE]: CollisionLayer.PLAYER | CollisionLayer.VEHICLE | CollisionLayer.NPC,
+  [CollisionLayer.ROCK]: CollisionLayer.PLAYER | CollisionLayer.VEHICLE | CollisionLayer.NPC,
+  [CollisionLayer.FURNITURE]: CollisionLayer.PLAYER | CollisionLayer.NPC,
+  [CollisionLayer.INTERIOR_WALL]: CollisionLayer.PLAYER | CollisionLayer.NPC,
+  [CollisionLayer.TERRAIN]: CollisionLayer.PLAYER | CollisionLayer.VEHICLE | CollisionLayer.NPC,
+  [CollisionLayer.WATER]: CollisionLayer.PLAYER | CollisionLayer.VEHICLE,
+};
+
+export function canLayersCollide(a: CollisionLayer, b: CollisionLayer): boolean {
+  return (COLLISION_MASK[a] & b) !== 0;
+}
+
+/**
+ * Solid 3D boulder / mountain rock collision resolver for players, vehicles, and NPCs.
+ * Respects vertical clearance so players jumping or climbing onto high boulders stand cleanly on top
+ * while never walking or driving through solid rock volumes.
+ */
+export function resolveRockCollisions(
+  x: number,
+  z: number,
+  actorRadius: number,
+  rocks: readonly RockCollider[],
+  actorY = 0
+): {
+  x: number;
+  z: number;
+  collided: boolean;
+  hitRockId?: string;
+  normalX: number;
+  normalZ: number;
+} {
+  let outX = x;
+  let outZ = z;
+  let collided = false;
+  let hitRockId: string | undefined;
+  let normalX = 0;
+  let normalZ = 0;
+
+  for (let i = 0; i < rocks.length; i++) {
+    const r = rocks[i];
+    // Vertical overlap check: if actor is well above the rock crown or far below its base, skip
+    if (actorY > r.y + r.height - 0.25 || actorY + 2.0 < r.y - 1.2) continue;
+    const dx = outX - r.x;
+    const dz = outZ - r.z;
+    const minDist = actorRadius + r.radius;
+    const distSq = dx * dx + dz * dz;
+    if (distSq < minDist * minDist) {
+      const dist = Math.sqrt(Math.max(distSq, 1e-6));
+      const nx = dist > 1e-4 ? dx / dist : 1;
+      const nz = dist > 1e-4 ? dz / dist : 0;
+      outX = r.x + nx * (minDist + 0.04);
+      outZ = r.z + nz * (minDist + 0.04);
+      collided = true;
+      hitRockId = r.id;
+      normalX = nx;
+      normalZ = nz;
+    }
+  }
+
+  return { x: outX, z: outZ, collided, hitRockId, normalX, normalZ };
+}
+
+/**
+ * Checks whether (x, z) lies on the paved vehicle-accessible mountain access road up to Vindhya Observatory.
+ */
+export function isOnMountainAccessRoad(x: number, z: number): boolean {
+  return Math.abs(x) <= 11.5 && z <= -290 && z >= -394;
+}
+
+/**
+ * Prevents ground vehicles (cars, bikes, trucks, buses) from entering or clipping into steep
+ * non-road mountain slopes (Vindhya 62m Peak, Sahyadri 48m Peak, Vanadev Peak).
+ * Allows smooth driving on gentle terrain (< 21 deg) and on the paved Observatory Mountain Access Road.
+ */
+export function resolveVehicleMountainCollision(
+  prevX: number,
+  prevZ: number,
+  nextX: number,
+  nextZ: number,
+  vehicleRadius: number,
+  speed: number
+): {
+  x: number;
+  z: number;
+  collided: boolean;
+  slopeDeg: number;
+  impactSpeed: number;
+} {
+  // Always allow driving on the designated paved mountain observatory road
+  if (isOnMountainAccessRoad(nextX, nextZ)) {
+    const slopeInfo = evaluateMountainSlope(nextX, nextZ);
+    return { x: nextX, z: nextZ, collided: false, slopeDeg: slopeInfo.slopeDeg, impactSpeed: 0 };
+  }
+
+  const nextH = groundHeightAt(nextX, nextZ);
+  const prevH = groundHeightAt(prevX, prevZ);
+  const slopeInfo = evaluateMountainSlope(nextX, nextZ);
+  const stepDist = Math.max(0.05, Math.hypot(nextX - prevX, nextZ - prevZ));
+  const stepClimbDeg = (Math.atan2(Math.max(0, nextH - prevH), stepDist) * 180) / Math.PI;
+
+  // Steep mountain cliff/rock face check: block ground vehicles trying to climb >= 21 deg slopes above 2.4m elevation
+  const isSteepMountain = nextH > 2.4 && (slopeInfo.slopeDeg >= 21 || stepClimbDeg >= 23) && nextH > prevH - 0.05;
+  if (!isSteepMountain) {
+    return { x: nextX, z: nextZ, collided: false, slopeDeg: slopeInfo.slopeDeg, impactSpeed: 0 };
+  }
+
+  // Compute downhill gradient normal so the vehicle slides/deflects cleanly off the mountain flank instead of penetrating!
+  const eps = Math.max(1.5, vehicleRadius * 0.75);
+  const gx = (groundHeightAt(nextX + eps, nextZ) - groundHeightAt(nextX - eps, nextZ)) / (2 * eps);
+  const gz = (groundHeightAt(nextX, nextZ + eps) - groundHeightAt(nextX, nextZ - eps)) / (2 * eps);
+  const gLen = Math.hypot(gx, gz) || 1;
+  // Downhill unit normal points away from the mountain peak
+  const downX = -gx / gLen;
+  const downZ = -gz / gLen;
+
+  // Slide component along contour tangent (damped) + slight pushback downhill
+  const moveX = nextX - prevX;
+  const moveZ = nextZ - prevZ;
+  const intoMountain = -(moveX * downX + moveZ * downZ);
+  const tangentX = moveX + downX * Math.max(0, intoMountain);
+  const tangentZ = moveZ + downZ * Math.max(0, intoMountain);
+
+  const safeX = prevX + tangentX * 0.35 + downX * 0.14;
+  const safeZ = prevZ + tangentZ * 0.35 + downZ * 0.14;
+
+  // Verify the deflected position isn't deeper into the mountain
+  const finalX = groundHeightAt(safeX, safeZ) <= prevH + 0.35 ? safeX : prevX + downX * 0.12;
+  const finalZ = groundHeightAt(safeX, safeZ) <= prevH + 0.35 ? safeZ : prevZ + downZ * 0.12;
+
+  return {
+    x: finalX,
+    z: finalZ,
+    collided: true,
+    slopeDeg: Math.max(slopeInfo.slopeDeg, stepClimbDeg),
+    impactSpeed: Math.abs(speed),
+  };
+}
+
+export interface VehicleSuspensionResult {
+  rideY: number;
+  pitch: number;
+  roll: number;
+  wheelContacts: [number, number, number, number]; // FL, FR, RL, RR ground heights
+}
+
+/**
+ * 4-wheel ground contact suspension calculator.
+ * Samples exact terrain/bridge elevation under all 4 tires so vehicles never float on slopes/bridges
+ * and exhibit authentic chassis pitch, roll, and suspension damping.
+ */
+export function computeVehicleSuspension(
+  x: number,
+  z: number,
+  yaw: number,
+  speed: number,
+  prevSpeed: number,
+  steer: number,
+  maxSpeed: number,
+  dt: number,
+  halfWheelbase = 1.65,
+  halfTrack = 0.85
+): VehicleSuspensionResult {
+  const sinY = Math.sin(yaw);
+  const cosY = Math.cos(yaw);
+  const rightX = cosY;
+  const rightZ = -sinY;
+
+  const fl = groundHeightAt(x + sinY * halfWheelbase - rightX * halfTrack, z + cosY * halfWheelbase - rightZ * halfTrack);
+  const fr = groundHeightAt(x + sinY * halfWheelbase + rightX * halfTrack, z + cosY * halfWheelbase + rightZ * halfTrack);
+  const rl = groundHeightAt(x - sinY * halfWheelbase - rightX * halfTrack, z - cosY * halfWheelbase - rightZ * halfTrack);
+  const rr = groundHeightAt(x - sinY * halfWheelbase + rightX * halfTrack, z - cosY * halfWheelbase + rightZ * halfTrack);
+
+  const frontAvg = (fl + fr) * 0.5;
+  const rearAvg = (rl + rr) * 0.5;
+  const leftAvg = (fl + rl) * 0.5;
+  const rightAvg = (fr + rr) * 0.5;
+  const centerY = groundHeightAt(x, z);
+  const avgWheelY = (fl + fr + rl + rr) * 0.25;
+  const rideY = Math.max(centerY, avgWheelY);
+
+  const accelDelta = (speed - prevSpeed) / Math.max(0.01, dt);
+  const terrainPitch = Math.max(-0.42, Math.min(0.42, -Math.atan2(frontAvg - rearAvg, halfWheelbase * 2)));
+  const accelPitch = Math.max(-0.08, Math.min(0.08, -accelDelta * 0.004));
+  const terrainRoll = Math.max(-0.28, Math.min(0.28, Math.atan2(leftAvg - rightAvg, halfTrack * 2)));
+  const cornerRoll = Math.max(-0.12, Math.min(0.12, steer * (speed / Math.max(1, maxSpeed)) * 0.11));
+
+  return {
+    rideY,
+    pitch: terrainPitch + accelPitch,
+    roll: terrainRoll + cornerRoll,
+    wheelContacts: [fl, fr, rl, rr],
+  };
+}
+
+/**
+ * Deterministic, conflict-free player animation state resolver.
+ * Guarantees only one primary animation state is active at any instant (no overlapping/stuck states).
+ */
+export function resolvePlayerAnimPriority(params: {
+  inWater: boolean;
+  underwater: boolean;
+  isClimbing: boolean;
+  isFallingFast: boolean;
+  playerGrounded: boolean;
+  kickActive: boolean;
+  isBlocking: boolean;
+  attackActive: boolean;
+  isGun: boolean;
+  reloading: boolean;
+  isDodging: boolean;
+  isSitting: boolean;
+  moving: boolean;
+  sprinting: boolean;
+}): string {
+  if (params.inWater) return params.underwater ? 'Diving' : 'Swimming';
+  if (params.isFallingFast) return 'Falling';
+  if (params.isDodging) return 'Dodging';
+  if (params.kickActive) return 'Kicking';
+  if (params.isBlocking) return 'Blocking';
+  if (params.attackActive) return params.isGun ? 'Firing' : 'Combat';
+  if (params.reloading) return 'Reloading';
+  if (params.isClimbing && params.moving && params.playerGrounded) return 'Climbing';
+  if (!params.playerGrounded) return 'Jumping';
+  if (params.isSitting) return 'Sitting';
+  if (params.isGun) return params.moving ? (params.sprinting ? 'Sprint Armed' : 'Walk Armed') : 'Aiming';
+  if (params.moving) return params.sprinting ? 'Running' : 'Walking';
+  return 'Idle';
+}
+
+/**
+ * Validates that no mountain peak or mainland inland district has ocean water flooding above terrain.
+ */
+export function validateTerrainIntegrity(): {
+  valid: boolean;
+  issues: string[];
+  samplesChecked: number;
+} {
+  const issues: string[] = [];
+  let samplesChecked = 0;
+
+  // Check Vindhya Mountain massif (all 4 flanks) + inland downtown + all mountain islands dynamically from ISLAND_DEFS
+  const checkPoints: { label: string; x: number; z: number; minH: number }[] = [
+    { label: 'Vindhya Summit', x: VINDHYA_PEAK_CENTER.x, z: VINDHYA_PEAK_CENTER.z, minH: 50 },
+    { label: 'Vindhya South Slope', x: VINDHYA_PEAK_CENTER.x, z: VINDHYA_PEAK_CENTER.z + 75, minH: 10 },
+    { label: 'Vindhya East Ridge', x: VINDHYA_PEAK_CENTER.x + 85, z: VINDHYA_PEAK_CENTER.z + 15, minH: 6 },
+    { label: 'Vindhya West Ridge', x: VINDHYA_PEAK_CENTER.x - 85, z: VINDHYA_PEAK_CENTER.z + 15, minH: 6 },
+    { label: 'Rajwada Downtown', x: 0, z: 0, minH: -0.05 },
+    { label: 'Civil Lines', x: -45, z: 45, minH: -0.05 },
+  ];
+
+  for (const isl of ISLAND_DEFS) {
+    if (isl.hasMountainPeak) {
+      checkPoints.push({
+        label: `${isl.name} Peak`,
+        x: isl.x - isl.radius * 0.14,
+        z: isl.z - isl.radius * 0.24,
+        minH: Math.max(12, isl.maxElevation + (isl.peakHeight || 0) * 0.6),
+      });
+    }
+  }
+
+  for (const pt of checkPoints) {
+    samplesChecked++;
+    const h = groundHeightAt(pt.x, pt.z);
+    const wd = getWaterDepthAt(pt.x, pt.z);
+    if (!Number.isFinite(h) || h < pt.minH) {
+      issues.push(`${pt.label} elevation invalid (${h.toFixed(2)}m < ${pt.minH}m)`);
+    }
+    if (wd > 0.05) {
+      issues.push(`${pt.label} flooded by water (depth=${wd.toFixed(2)}m)`);
+    }
+  }
+
+  return { valid: issues.length === 0, issues, samplesChecked };
 }

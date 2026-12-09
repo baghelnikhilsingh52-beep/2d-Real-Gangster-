@@ -13,6 +13,7 @@ import {
   DynamicWorldState,
   GameScreenState,
   GraphicsQuality,
+  HomeLayoutPreset,
   HudSnapshot,
   InteriorBuildingType,
   MinimapBlip,
@@ -20,6 +21,8 @@ import {
   NpcPersonality,
   PedestrianDensity,
   PlayableVehicleType,
+  QaDiagnosticReport,
+  RockCollider,
   SpaceLocationId,
   SpacePhase,
   TreeCollider,
@@ -34,6 +37,8 @@ import {
   INITIAL_COMPANIONS,
   ISLAND_DEFS,
   LANDMARKS,
+  MAINLAND_COAST_END,
+  MAINLAND_COAST_START,
   OCEAN_WORLD_LIMIT,
   PORT_DEFS,
   PROPERTY_CATALOG,
@@ -54,6 +59,7 @@ import {
   computeAvoidanceVelocity,
   computeFallDamage,
   computeVehicleNpcImpact,
+  computeVehicleSuspension,
   evaluateMountainSlope,
   evaluateWantedLevel,
   getActiveStreamChunks,
@@ -72,7 +78,10 @@ import {
   resolveCameraCollision,
   resolveCircleSeparation,
   resolveCollisionAABB,
+  resolvePlayerAnimPriority,
+  resolveRockCollisions,
   resolveTreeCollisions,
+  resolveVehicleMountainCollision,
   resolveVehicleVehicleCollision,
   SpacecraftFlightState,
   stepAircraftPhysics,
@@ -82,6 +91,7 @@ import {
   stepVehicleWaterState,
   terrainBedHeightAt,
 } from './worldLogic';
+import { runAutomatedGameQa } from './gameQA';
 import { createProceduralTextures, ProceduralTextureSet } from './textures';
 import {
   ArticulatedCharacter,
@@ -114,12 +124,22 @@ import {
   NpcScheduleProfile,
   RigPoseTargets,
 } from './worldSim';
+import { MegaWorldChunkStreamer } from './megaArchitecture';
+import {
+  getCityGovernmentAt,
+  getHomeRoomAtLocalPos,
+  getMegaDistrictAt,
+  getNearbySecretLocation,
+  SECRET_LOCATIONS,
+} from './megaWorld';
 
 export interface EngineCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
   onToast: (message: string) => void;
   onLandmarkInteract: (landmarkId: string) => void;
   onPropertyEnter: (propertyId: string) => void;
+  onSecretInteract?: (secretId: string) => void;
+  onDiscoveryUpdate?: (districtId: string | null, secretId: string | null) => void;
   onBuildingEnter?: (buildingId: string, buildingName: string, buildingType: InteriorBuildingType) => void;
   onOpenDialogue: (dialogue: ActiveDialogueState) => void;
   onJobCheckpointReached: () => void;
@@ -346,6 +366,10 @@ export class IndrapurGameEngine {
   private treeColliders: TreeCollider[] = [];
   private treeChunkMap = new Map<string, TreeCollider[]>();
   private treeShakeTimers = new Map<number, number>();
+  private rockColliders: RockCollider[] = [];
+  private rockChunkMap = new Map<string, RockCollider[]>();
+  private hiddenExteriorObjects: THREE.Object3D[] = [];
+  private fpsSmooth = 60;
 
   // Waypoint beacon
   private beaconGroup: THREE.Group;
@@ -359,6 +383,15 @@ export class IndrapurGameEngine {
   // v5: Climbable Mountain Exploration & Surrounding 5-Region Ocean Archipelago
   private mountainSystem: MountainExplorationSystem;
   private oceanSystem: OceanArchipelagoSystem;
+  // v7: 10x Mainland Mega-District Chunk Streamer & Secret Facilities
+  private megaStreamer: MegaWorldChunkStreamer;
+  private activeMegaColliders: ColliderAABB[] = [];
+  private activeMegaTrees: TreeCollider[] = [];
+  private activeMegaChunkCount = 0;
+  private lastReportedDistrictId: string | null = null;
+  private lastReportedSecretId: string | null = null;
+  private activeHomeWallColor: string | undefined = undefined;
+  private activeHomeLayout: HomeLayoutPreset | undefined = undefined;
   private activeIslandColliders: ColliderAABB[] = [];
   private activeIslandBuildings: IslandEnterableBuilding[] = [];
   private activeIslandCount = 0;
@@ -708,8 +741,9 @@ export class IndrapurGameEngine {
     this.mountainSystem = new MountainExplorationSystem();
     this.scene.add(this.mountainSystem.group);
     this.registerAdditionalTrees(this.mountainSystem.mountainTrees);
+    this.registerAdditionalRocks(this.mountainSystem.mountainRocks);
 
-    // v5: Surrounding 4-Sided Ocean, 5 Ocean Regions & 9 Fully Developed Visitable Islands
+    // v5: Surrounding 4-Sided Ocean, 5 Ocean Regions & 13 Fully Developed Visitable Islands
     this.oceanSystem = new OceanArchipelagoSystem(this.textures.waterMap);
     this.scene.add(this.oceanSystem.group);
     for (const dc of this.oceanSystem.dockColliders) {
@@ -718,6 +752,10 @@ export class IndrapurGameEngine {
     for (const ch of this.oceanSystem.islandChunks) {
       this.registerAdditionalTrees(ch.trees);
     }
+
+    // v7: 10x Expanded Mainland Chunk-Streamed Districts, Global Architectures & 16 Secret Facilities
+    this.megaStreamer = new MegaWorldChunkStreamer();
+    this.scene.add(this.megaStreamer.group);
 
     // Multi-Floor 3D Walkable Interior System (Floor 1, Stairs, Floor 2, Elevator, Rooftop)
     this.interiorSystem = new MultiFloorInteriorSystem();
@@ -853,10 +891,35 @@ export class IndrapurGameEngine {
     terrain.receiveShadow = true;
     this.scene.add(terrain);
 
+    // v7: Outer 10x Expanded Mainland Ground Ring (r = 560m .. 1,768m coastline) preserving central high-res terrain!
+    const outerGrassTex = this.textures.grassMap.clone();
+    outerGrassTex.needsUpdate = true;
+    outerGrassTex.repeat.set(36, 36);
+    const outerTerrainGeo = new THREE.RingGeometry(560, MAINLAND_COAST_END + 6, 96, 12);
+    outerTerrainGeo.rotateX(-Math.PI / 2);
+    const oPos = outerTerrainGeo.attributes.position;
+    for (let i = 0; i < oPos.count; i++) {
+      const vx = oPos.getX(i);
+      const vz = oPos.getZ(i);
+      oPos.setY(i, terrainBedHeightAt(vx, vz) - 0.03);
+    }
+    outerTerrainGeo.computeVertexNormals();
+    const outerTerrain = new THREE.Mesh(
+      outerTerrainGeo,
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: outerGrassTex,
+        roughness: 0.95,
+        metalness: 0,
+      })
+    );
+    outerTerrain.receiveShadow = true;
+    this.scene.add(outerTerrain);
+
     // Surrounding coastline opens cleanly onto beaches, harbours & the 5 Ocean Regions (no perimeter barrier cones)
 
-    // Navigable 3D Narmada River running North-South across the 5x state
-    const waterGeo = new THREE.PlaneGeometry(RIVER_MAX_X - RIVER_MIN_X + 6, 1180, 1, 1);
+    // Navigable 3D Narmada River running North-South across the full 10x expanded mainland state
+    const waterGeo = new THREE.PlaneGeometry(RIVER_MAX_X - RIVER_MIN_X + 6, MAINLAND_COAST_START * 2 + 40, 1, 1);
     waterGeo.rotateX(-Math.PI / 2);
     const waterMat = new THREE.MeshPhysicalMaterial({
       color: 0x3fa3c4,
@@ -888,7 +951,7 @@ export class IndrapurGameEngine {
       roughness: 0.85,
     });
     [RIVER_MIN_X - 1.4, RIVER_MAX_X + 1.4].forEach((bx) => {
-      const walk = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.35, 960), bankMat);
+      const walk = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.35, MAINLAND_COAST_START * 1.92), bankMat);
       walk.position.set(bx, 0.08, 0);
       walk.receiveShadow = true;
       this.scene.add(walk);
@@ -1450,7 +1513,37 @@ export class IndrapurGameEngine {
   }
 
   private getWorldCollidersAt(x: number, z: number): ColliderAABB[] {
-    return Math.hypot(x, z) < 570 ? this.colliders : this.activeIslandColliders;
+    const r = Math.hypot(x, z);
+    if (r < 540) return this.colliders;
+    if (r < MAINLAND_COAST_END + 30) return this.activeMegaColliders;
+    return this.activeIslandColliders.length > 0
+      ? [...this.activeIslandColliders, ...this.activeMegaColliders]
+      : this.activeMegaColliders;
+  }
+
+  private registerAdditionalRocks(rocks: RockCollider[]) {
+    for (const r of rocks) {
+      this.rockColliders.push(r);
+      const ck = getChunkKey(r.x, r.z, WORLD_CHUNK_SIZE);
+      const arr = this.rockChunkMap.get(ck);
+      if (arr) arr.push(r);
+      else this.rockChunkMap.set(ck, [r]);
+    }
+  }
+
+  private getNearbyRocks(x: number, z: number): RockCollider[] {
+    const cx = Math.floor(x / WORLD_CHUNK_SIZE);
+    const cz = Math.floor(z / WORLD_CHUNK_SIZE);
+    const out: RockCollider[] = [];
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const list = this.rockChunkMap.get(`${cx + dx},${cz + dz}`);
+        if (list) {
+          for (let i = 0; i < list.length; i++) out.push(list[i]);
+        }
+      }
+    }
+    return out;
   }
 
   private getNearbyTrees(x: number, z: number): TreeCollider[] {
@@ -1464,6 +1557,9 @@ export class IndrapurGameEngine {
           for (let i = 0; i < list.length; i++) out.push(list[i]);
         }
       }
+    }
+    for (let i = 0; i < this.activeMegaTrees.length; i++) {
+      out.push(this.activeMegaTrees[i]);
     }
     return out;
   }
@@ -3058,20 +3154,62 @@ export class IndrapurGameEngine {
     this.ownedFurnitureIds = [...ownedIds];
     if (this.insidePropertyId && this.insideBuildingType) {
       const isOwnedHome = PROPERTY_CATALOG.some((p) => p.id === this.insidePropertyId);
-      this.interiorSystem.applyTheme(this.insideBuildingType, this.ownedFurnitureIds, isOwnedHome);
+      this.interiorSystem.applyTheme(
+        this.insideBuildingType,
+        this.ownedFurnitureIds,
+        isOwnedHome,
+        this.activeHomeWallColor,
+        this.activeHomeLayout
+      );
     }
     // Keep FURNITURE_CATALOG referenced for theme syncing
     void FURNITURE_CATALOG.length;
   }
 
-  public enterPropertyInterior(propertyId: string) {
+  public applyHomeCustomization(wallColor?: string, layout?: HomeLayoutPreset) {
+    this.activeHomeWallColor = wallColor;
+    this.activeHomeLayout = layout;
+    if (this.insidePropertyId && this.insideBuildingType) {
+      const isOwnedHome = PROPERTY_CATALOG.some((p) => p.id === this.insidePropertyId);
+      if (isOwnedHome) {
+        this.interiorSystem.applyTheme(
+          this.insideBuildingType,
+          this.ownedFurnitureIds,
+          true,
+          wallColor,
+          layout
+        );
+      }
+    }
+  }
+
+  public setInteriorTvColor(hex: string) {
+    this.interiorSystem.setTvChannelColor(hex);
+  }
+
+  public enterPropertyInterior(propertyId: string, wallColor?: string, layout?: HomeLayoutPreset) {
     const prop = PROPERTY_CATALOG.find((p) => p.id === propertyId);
+    this.activeHomeWallColor = wallColor;
+    this.activeHomeLayout = layout;
     this.enterBuildingInterior(
       propertyId,
       prop?.name || 'Indrapur Residence',
-      'house',
+      prop?.category === 'modern_apartment' || prop?.category === 'glass_penthouse' ? 'apartment' : 'house',
       true
     );
+  }
+
+  public enterSecretInterior(secretId: string) {
+    const sec = SECRET_LOCATIONS.find((s) => s.id === secretId);
+    if (!sec) return;
+    this.enterBuildingInterior(sec.id, sec.name, sec.interiorType, false);
+  }
+
+  private restoreHiddenExteriorShells() {
+    for (const obj of this.hiddenExteriorObjects) {
+      obj.visible = true;
+    }
+    this.hiddenExteriorObjects = [];
   }
 
   public enterBuildingInterior(
@@ -3084,22 +3222,70 @@ export class IndrapurGameEngine {
     if (!this.insidePropertyId) {
       this.exteriorReturnPos = { x: this.playerX, z: this.playerZ };
     }
+    this.restoreHiddenExteriorShells();
+
     this.insidePropertyId = buildingId;
     this.insideBuildingName = buildingName;
     this.insideBuildingType = buildingType;
     this.currentFloor = 1;
     this.onRooftop = false;
+
+    // Anchor surface buildings at their REAL world coordinates so the surrounding 3D city stays 100% visible through windows & rooftop!
+    const isIsolatedInterior =
+      buildingType === 'space_station' ||
+      buildingType === 'ship_interior' ||
+      buildingType === 'secret_lab' ||
+      buildingType === 'alien_chamber' ||
+      buildingType === 'moon_archive';
+
+    if (isIsolatedInterior) {
+      this.interiorSystem.setWorldAnchor(INTERIOR_ORIGIN_X, 0, INTERIOR_ORIGIN_Z, false);
+    } else {
+      const prop = PROPERTY_CATALOG.find((p) => p.id === buildingId);
+      const lm = LANDMARKS.find((l) => l.id === buildingId);
+      const islBld = this.activeIslandBuildings.find((b) => b.id === buildingId);
+      const anchorX = prop ? prop.x : lm ? lm.x : islBld ? islBld.doorX : this.exteriorReturnPos.x;
+      const anchorZ = prop ? prop.z : lm ? lm.z : islBld ? islBld.doorZ - 10 : this.exteriorReturnPos.z - 10;
+      const anchorY = Math.max(0, groundHeightAt(anchorX, anchorZ));
+      this.interiorSystem.setWorldAnchor(anchorX, anchorY, anchorZ, true);
+
+      // Temporarily hide ONLY the exterior shell mesh(es) overlapping this exact interior footprint (never hide the surrounding city!)
+      const hideIfOverlapping = (grp: THREE.Object3D, bx: number, bz: number, radius: number) => {
+        if (Math.hypot(bx - anchorX, bz - anchorZ) < radius && grp.visible) {
+          grp.visible = false;
+          if (!this.hiddenExteriorObjects.includes(grp)) {
+            this.hiddenExteriorObjects.push(grp);
+          }
+        }
+      };
+      for (const item of this.destructibles) {
+        hideIfOverlapping(item.group, item.x, item.z, 17);
+      }
+      for (const item of this.worldStreamGroups) {
+        hideIfOverlapping(item.group, item.x, item.z, 16);
+      }
+    }
+
     this.interiorSystem.group.visible = true;
     this.interiorSystem.doorOpen = false;
     this.interiorSystem.setElevatorTargetFloor(1);
-    this.interiorSystem.applyTheme(buildingType, this.ownedFurnitureIds, isOwnedHome);
+    this.interiorSystem.applyTheme(
+      buildingType,
+      this.ownedFurnitureIds,
+      isOwnedHome,
+      isOwnedHome ? this.activeHomeWallColor : undefined,
+      isOwnedHome ? this.activeHomeLayout : undefined
+    );
 
-    this.playerX = INTERIOR_ORIGIN_X;
-    this.playerZ = INTERIOR_ORIGIN_Z + 2.8;
-    this.playerY = 0;
+    const ox = this.interiorSystem.originX;
+    const oy = this.interiorSystem.originY;
+    const oz = this.interiorSystem.originZ;
+    this.playerX = ox;
+    this.playerZ = oz + 2.8;
+    this.playerY = oy;
     this.playerVy = 0;
     this.playerGrounded = true;
-    this.fallStartY = 0;
+    this.fallStartY = oy;
     this.inWater = false;
     this.underwater = false;
     this.playerYaw = Math.PI;
@@ -3119,17 +3305,21 @@ export class IndrapurGameEngine {
 
   public useInteriorElevator(targetFloor: 1 | 2 | 3) {
     if (!this.insidePropertyId) return;
-    const floorY = this.interiorSystem.setElevatorTargetFloor(targetFloor);
+    const localFloorY = this.interiorSystem.setElevatorTargetFloor(targetFloor);
+    const ox = this.interiorSystem.originX;
+    const oy = this.interiorSystem.originY;
+    const oz = this.interiorSystem.originZ;
+    const worldFloorY = oy + localFloorY;
     this.currentFloor = targetFloor;
     this.onRooftop = targetFloor === 3;
-    this.playerX = INTERIOR_ORIGIN_X;
-    this.playerZ = targetFloor === 3 ? INTERIOR_ORIGIN_Z + 3.2 : INTERIOR_ORIGIN_Z - 4.4;
-    this.playerY = floorY;
+    this.playerX = ox;
+    this.playerZ = targetFloor === 3 ? oz + 0.8 : oz - 4.4;
+    this.playerY = worldFloorY;
     this.playerVy = 0;
     this.playerGrounded = true;
-    this.fallStartY = floorY;
-    this.playerYaw = 0;
-    this.camYaw = 0;
+    this.fallStartY = worldFloorY;
+    this.playerYaw = targetFloor === 3 ? Math.PI : 0;
+    this.camYaw = targetFloor === 3 ? Math.PI : 0;
     this.playerChar.group.visible = true;
     this.playerChar.group.position.set(this.playerX, this.playerY, this.playerZ);
     this.playerChar.group.rotation.y = this.playerYaw;
@@ -3138,7 +3328,7 @@ export class IndrapurGameEngine {
     this.pushHudSnapshot();
     if (!this.disposed) this.renderer.render(this.scene, this.camera);
     soundEngine.playSfx('interact');
-    const label = targetFloor === 3 ? 'Rooftop Sky Deck (8.4m)' : targetFloor === 2 ? 'Floor 2 Suites & Offices' : 'Ground Floor Lobby';
+    const label = targetFloor === 3 ? 'Rooftop Sky Deck (8.4m)' : targetFloor === 2 ? 'Floor 2 Suites & Balcony' : 'Ground Floor Lobby';
     this.callbacks.onToast(`Elevator arrived: ${label}`);
   }
 
@@ -3158,6 +3348,7 @@ export class IndrapurGameEngine {
     this.currentFloor = 1;
     this.onRooftop = false;
     this.interiorSystem.group.visible = false;
+    this.restoreHiddenExteriorShells();
 
     if (wasStation) {
       this.spacePhase = 'space_flight';
@@ -3175,6 +3366,7 @@ export class IndrapurGameEngine {
     this.playerGrounded = true;
     this.fallStartY = this.playerY;
     this.isSitting = false;
+    this.stepWorldStreaming();
     this.snapCameraToGameplay();
     soundEngine.playSfx('door');
   }
@@ -3368,7 +3560,10 @@ export class IndrapurGameEngine {
       this.insidePropertyId = null;
       this.insideBuildingName = null;
       this.insideBuildingType = null;
+      this.currentFloor = 1;
+      this.onRooftop = false;
       this.interiorSystem.group.visible = false;
+      this.restoreHiddenExteriorShells();
     }
     const gy = Math.max(0, groundHeightAt(x, z));
     if (this.currentVehicle) {
@@ -3395,6 +3590,8 @@ export class IndrapurGameEngine {
     this.stepWorldStreaming();
     this.populateIslandLifeIfNeeded();
     this.snapCameraToGameplay();
+    this.pushHudSnapshot();
+    if (!this.disposed) this.renderer.render(this.scene, this.camera);
   }
 
   private populateIslandLifeIfNeeded() {
@@ -3929,8 +4126,8 @@ export class IndrapurGameEngine {
     }
 
     if (this.insidePropertyId) {
-      const lx = this.playerX - INTERIOR_ORIGIN_X;
-      const lz = this.playerZ - INTERIOR_ORIGIN_Z;
+      const lx = this.playerX - this.interiorSystem.originX;
+      const lz = this.playerZ - this.interiorSystem.originZ;
       if (this.interiorSystem.isNearElevator(lx, lz)) {
         const nextF = (this.currentFloor === 1 ? 2 : this.currentFloor === 2 ? 3 : 1) as 1 | 2 | 3;
         this.useInteriorElevator(nextF);
@@ -3972,6 +4169,8 @@ export class IndrapurGameEngine {
       this.enterCurrentShipInterior();
     } else if (near.kind === 'property') {
       this.callbacks.onPropertyEnter(near.id);
+    } else if (near.kind === 'secret_facility') {
+      this.callbacks.onSecretInteract?.(near.id);
     } else if (near.kind === 'landmark') {
       const islandBld = this.activeIslandBuildings.find((b) => b.id === near.id);
       if (islandBld) {
@@ -3981,7 +4180,9 @@ export class IndrapurGameEngine {
       const lm = LANDMARKS.find((l) => l.id === near.id);
       if (lm && (lm.enterable || ['market', 'mall', 'restaurant', 'hospital', 'school', 'residential', 'police', 'skyscraper', 'airport', 'industrial', 'government', 'hotel', 'office', 'town', 'village', 'spaceport', 'military'].includes(lm.type))) {
         const mapType = (t: string): InteriorBuildingType => {
-          if (t === 'market' || t === 'restaurant') return 'shop';
+          if (t === 'restaurant') return 'restaurant';
+          if (t === 'school') return 'school';
+          if (t === 'market') return 'shop';
           if (t === 'mall') return 'mall';
           if (t === 'hospital') return 'hospital';
           if (t === 'police' || t === 'military') return 'police';
@@ -4078,8 +4279,8 @@ export class IndrapurGameEngine {
     }
 
     if (this.insidePropertyId) {
-      const lx = this.playerX - INTERIOR_ORIGIN_X;
-      const lz = this.playerZ - INTERIOR_ORIGIN_Z;
+      const lx = this.playerX - this.interiorSystem.originX;
+      const lz = this.playerZ - this.interiorSystem.originZ;
       if (this.interiorSystem.isNearElevator(lx, lz)) {
         const nextF = this.currentFloor === 1 ? 'Floor 2' : this.currentFloor === 2 ? 'Rooftop' : 'Floor 1';
         return { kind: 'elevator', id: 'elevator', label: `Use Elevator -> ${nextF}`, sublabel: this.insideBuildingName || 'Building' };
@@ -4120,8 +4321,19 @@ export class IndrapurGameEngine {
       }
     }
 
+    const nearSecretMatch = getNearbySecretLocation(this.playerX, this.playerZ, 28);
+    if (nearSecretMatch) {
+      const nearSecret = nearSecretMatch.secret;
+      return {
+        kind: 'secret_facility',
+        id: nearSecret.id,
+        label: `Investigate ${nearSecret.name}`,
+        sublabel: `Clearance Lv.${nearSecret.requiredClearance} · ${nearSecret.category === 'moon_fiction' ? 'Fictional Moon Complex' : nearSecret.category === 'alien' ? 'Alien Research' : 'Classified Facility'}`,
+      };
+    }
+
     for (const p of PROPERTY_CATALOG) {
-      if (Math.hypot(p.x - this.playerX, p.z - this.playerZ) < 7.5) {
+      if (Math.hypot(p.x - this.playerX, p.z - this.playerZ) < 10.5) {
         return { kind: 'property', id: p.id, label: `Enter ${p.name}`, sublabel: p.district };
       }
     }
@@ -4299,6 +4511,7 @@ export class IndrapurGameEngine {
     const nowMs = performance.now();
     const rawDt = Math.max(0.001, (nowMs - this.lastFrameMs) / 1000);
     this.lastFrameMs = nowMs;
+    this.fpsSmooth = this.fpsSmooth * 0.92 + Math.min(120, 1 / rawDt) * 0.08;
     const dt = Math.min(rawDt, 0.05);
     this.elapsedSec += dt;
 
@@ -4664,16 +4877,18 @@ export class IndrapurGameEngine {
         this.playerX = targetX;
         this.playerZ = targetZ;
       } else if (this.insidePropertyId) {
+        const ox = this.interiorSystem.originX;
+        const oz = this.interiorSystem.originZ;
         const floorCols = this.interiorSystem.getWallCollidersForFloor(this.currentFloor);
         const res = resolveCollisionAABB(targetX, targetZ, 0.48, floorCols, 9999);
-        targetX = THREE.MathUtils.clamp(res.x, INTERIOR_ORIGIN_X - 13.5, INTERIOR_ORIGIN_X + 13.5);
-        targetZ = THREE.MathUtils.clamp(res.z, INTERIOR_ORIGIN_Z - 11.5, INTERIOR_ORIGIN_Z + 17.5);
+        targetX = THREE.MathUtils.clamp(res.x, ox - 13.5, ox + 13.5);
+        targetZ = THREE.MathUtils.clamp(res.z, oz - 11.5, oz + 17.5);
         this.playerX = targetX;
         this.playerZ = targetZ;
 
         // Walking out through the open front door on Floor 1 returns smoothly to the street
-        const localZ = this.playerZ - INTERIOR_ORIGIN_Z;
-        const localX = this.playerX - INTERIOR_ORIGIN_X;
+        const localZ = this.playerZ - oz;
+        const localX = this.playerX - ox;
         if (this.interiorSystem.doorOpen && this.currentFloor === 1 && localZ > 9.35 && Math.abs(localX) < 1.8) {
           this.exitPropertyInterior();
           return;
@@ -4699,6 +4914,13 @@ export class IndrapurGameEngine {
             this.treeShakeTimers.set(treeRes.hitTreeIndex, 0.42);
             this.spawnBurst(targetX, this.playerY + 2.6, targetZ, 3);
           }
+        }
+
+        // Solid 3D Mountain Boulder & Rock Collision (player never walks through boulders!)
+        const rockRes = resolveRockCollisions(targetX, targetZ, 0.55, this.getNearbyRocks(targetX, targetZ), this.playerY);
+        if (rockRes.collided) {
+          targetX = rockRes.x;
+          targetZ = rockRes.z;
         }
 
         // Solid collision against all grounded vehicles (player never walks through cars/bikes!)
@@ -4798,13 +5020,16 @@ export class IndrapurGameEngine {
       }
 
       let groundY = 0;
+      let ceilingY = 999;
       if (isMoonWalk) {
         groundY = MOON_CENTER.surfaceY;
       } else if (this.insidePropertyId) {
-        const localX = this.playerX - INTERIOR_ORIGIN_X;
-        const localZ = this.playerZ - INTERIOR_ORIGIN_Z;
-        const mf = getMultiFloorInteriorHeight(localX, localZ, this.playerY);
-        groundY = mf.floorY;
+        const localX = this.playerX - this.interiorSystem.originX;
+        const localZ = this.playerZ - this.interiorSystem.originZ;
+        const localY = this.playerY - this.interiorSystem.originY;
+        const mf = getMultiFloorInteriorHeight(localX, localZ, localY);
+        groundY = this.interiorSystem.originY + mf.floorY;
+        ceilingY = this.interiorSystem.originY + mf.ceilingY;
         this.currentFloor = mf.floorNumber;
         this.onRooftop = mf.onRooftop;
       } else {
@@ -4824,6 +5049,11 @@ export class IndrapurGameEngine {
       if (!this.playerGrounded || this.playerY > groundY + 0.02) {
         this.playerVy -= gravity * dt;
         this.playerY += this.playerVy * dt;
+        // Solid ceiling collision inside multi-floor buildings (prevents clipping into Floor 2/Rooftop from below!)
+        if (this.insidePropertyId && this.playerY + 1.85 > ceilingY && this.playerVy > 0) {
+          this.playerY = Math.max(groundY, ceilingY - 1.85);
+          this.playerVy = 0;
+        }
         this.fallStartY = Math.max(this.fallStartY, this.playerY);
 
         if (this.playerY <= groundY) {
@@ -4885,8 +5115,9 @@ export class IndrapurGameEngine {
           OCEAN_WORLD_LIMIT - 16
         );
         const tRes = resolveTreeCollisions(dRes.x, dRes.z, 0.55, this.getNearbyTrees(dRes.x, dRes.z), this.playerY);
-        this.playerX = tRes.x;
-        this.playerZ = tRes.z;
+        const rRes = resolveRockCollisions(tRes.x, tRes.z, 0.55, this.getNearbyRocks(tRes.x, tRes.z), this.playerY);
+        this.playerX = rRes.x;
+        this.playerZ = rRes.z;
       }
     }
 
@@ -5095,6 +5326,24 @@ export class IndrapurGameEngine {
       }
     }
 
+    // Deterministic conflict-free player animation state label
+    this.playerAnimState = resolvePlayerAnimPriority({
+      inWater: this.inWater,
+      underwater: this.underwater,
+      isClimbing: this.isClimbing,
+      isFallingFast,
+      playerGrounded: this.playerGrounded,
+      kickActive: this.kickAnimTimer > 0,
+      isBlocking: this.isBlocking,
+      attackActive: this.attackAnimTimer > 0,
+      isGun,
+      reloading: this.reloadTimer > 0,
+      isDodging: this.dodgeTimer > 0,
+      isSitting: this.isSitting,
+      moving,
+      sprinting,
+    });
+
     const slopeForIK = this.inWater || this.isSitting || !this.playerGrounded ? 0 : this.terrainSlopeDeg;
     applyBlendedCharacterRigPose(
       this.playerChar,
@@ -5215,6 +5464,8 @@ export class IndrapurGameEngine {
         dt
       );
 
+      const prevVehX = v.x;
+      const prevVehZ = v.z;
       const col = resolveCollisionAABB(
         next.x,
         next.z,
@@ -5225,12 +5476,17 @@ export class IndrapurGameEngine {
       );
       const nearTrees = this.getNearbyTrees(col.x, col.z);
       const treeCol = resolveTreeCollisions(col.x, col.z, v.mesh.radius, nearTrees, v.y);
-      v.x = treeCol.x;
-      v.z = treeCol.z;
+      // Solid 3D Rock/Boulder collision (cars never pass through mountain boulders!)
+      const rockCol = resolveRockCollisions(treeCol.x, treeCol.z, v.mesh.radius, this.getNearbyRocks(treeCol.x, treeCol.z), v.y);
+      // Steep Mountain Cliff Collision (prevents cars from entering non-road rocky mountain faces while allowing paved mountain roads!)
+      const mtnCol = resolveVehicleMountainCollision(prevVehX, prevVehZ, rockCol.x, rockCol.z, v.mesh.radius, next.speed);
+
+      v.x = mtnCol.x;
+      v.z = mtnCol.z;
       v.yaw = next.yaw;
       v.steerAngle = next.steerAngle;
 
-      const hitObstacle = col.collided || treeCol.collided;
+      const hitObstacle = col.collided || treeCol.collided || rockCol.collided || mtnCol.collided;
       if (treeCol.collided && treeCol.hitTreeIndex !== undefined) {
         this.treeShakeTimers.set(treeCol.hitTreeIndex, 0.75);
       }
@@ -5243,6 +5499,9 @@ export class IndrapurGameEngine {
         this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.55);
         soundEngine.playSfx('crash', 1.1);
         this.spawnBurst(v.x, v.y + 0.9, v.z, 14);
+        if (mtnCol.collided && Math.random() < 0.35) {
+          this.callbacks.onToast('Steep mountain rockface! Use the paved Vindhya Observatory Road or climb on foot.');
+        }
       } else if (hitObstacle) {
         v.speed = next.speed * 0.25;
       } else {
@@ -5287,15 +5546,10 @@ export class IndrapurGameEngine {
         }
       }
 
-      // Realistic spring suspension pitch + mountain/hill slope angle & cornering roll!
-      const accelDelta = (v.speed - prevSpeed) / Math.max(0.01, dt);
-      const fh = groundHeightAt(v.x + Math.sin(v.yaw) * 1.8, v.z + Math.cos(v.yaw) * 1.8);
-      const bh = groundHeightAt(v.x - Math.sin(v.yaw) * 1.8, v.z - Math.cos(v.yaw) * 1.8);
-      const slopePitch = THREE.MathUtils.clamp(-Math.atan2(fh - bh, 3.6), -0.42, 0.42);
-      const targetPitch = slopePitch + THREE.MathUtils.clamp(-accelDelta * 0.0045, -0.09, 0.09);
-      const targetRoll = THREE.MathUtils.clamp(steer * (v.speed / v.maxSpeed) * 0.12, -0.14, 0.14);
-      v.pitch = THREE.MathUtils.damp(v.pitch, targetPitch, 9, dt);
-      v.roll = THREE.MathUtils.damp(v.roll, targetRoll, 9, dt);
+      // 4-wheel grounded suspension physics (accurate tire ground contact on roads, bridges, and hills!)
+      const susp = computeVehicleSuspension(v.x, v.z, v.yaw, v.speed, prevSpeed, steer, v.maxSpeed, dt);
+      v.pitch = THREE.MathUtils.damp(v.pitch, susp.pitch, 9, dt);
+      v.roll = THREE.MathUtils.damp(v.roll, susp.roll, 9, dt);
 
       if (v.mesh.thrusterFlame) {
         v.mesh.thrusterFlame.visible = boost || v.speed > v.maxSpeed * 0.85;
@@ -5306,9 +5560,8 @@ export class IndrapurGameEngine {
         }
       }
 
-      const gy = groundHeightAt(v.x, v.z);
       if (getWaterDepthAt(v.x, v.z, v.y) <= 0.35) {
-        v.y = gy;
+        v.y = susp.rideY;
       }
       v.mesh.group.position.set(v.x, v.y, v.z);
       v.mesh.group.rotation.y = v.yaw;
@@ -5412,8 +5665,10 @@ export class IndrapurGameEngine {
         } else {
           const col = resolveCollisionAABB(nx, nz, v.mesh.radius, this.colliders);
           const tCol = resolveTreeCollisions(col.x, col.z, v.mesh.radius, this.getNearbyTrees(col.x, col.z), v.y);
-          v.x = tCol.x;
-          v.z = tCol.z;
+          const rCol = resolveRockCollisions(tCol.x, tCol.z, v.mesh.radius, this.getNearbyRocks(tCol.x, tCol.z), v.y);
+          const mCol = resolveVehicleMountainCollision(v.x, v.z, rCol.x, rCol.z, v.mesh.radius, v.speed);
+          v.x = mCol.x;
+          v.z = mCol.z;
           v.y = groundHeightAt(v.x, v.z);
         }
         v.vx = Math.sin(v.yaw) * v.speed;
@@ -5851,11 +6106,12 @@ export class IndrapurGameEngine {
       if (v.y < 3) vehObstacles.push({ x: v.x, z: v.z, radius: v.mesh.radius });
     }
 
+    const hideOutdoorNpcs =
+      this.spacePhase !== 'grounded' || (Boolean(this.insidePropertyId) && !this.interiorSystem.isWorldAnchored);
     for (const npc of this.npcs) {
       const distSq = (npc.x - this.playerX) ** 2 + (npc.z - this.playerZ) ** 2;
       const shouldShow =
-        !this.insidePropertyId &&
-        this.spacePhase === 'grounded' &&
+        !hideOutdoorNpcs &&
         npc.densityTier <= maxTier &&
         (npc.following || (npc.knockedOutTimer || 0) > 0 || distSq < renderRadiusSq);
       npc.char.group.visible = shouldShow && !(npc.following && !npc.waiting && this.currentVehicle);
@@ -5994,8 +6250,9 @@ export class IndrapurGameEngine {
         let nz = npc.z + vel.vz * dt;
         const safe = resolveCollisionAABB(nx, nz, 0.48, this.colliders);
         const tSafe = resolveTreeCollisions(safe.x, safe.z, 0.48, this.getNearbyTrees(safe.x, safe.z), 0);
-        nx = tSafe.x;
-        nz = tSafe.z;
+        const rSafe = resolveRockCollisions(tSafe.x, tSafe.z, 0.48, this.getNearbyRocks(tSafe.x, tSafe.z), groundHeightAt(tSafe.x, tSafe.z));
+        nx = rSafe.x;
+        nz = rSafe.z;
 
         for (const vo of vehObstacles) {
           const sep = resolveCircleSeparation(nx, nz, 0.45, vo.x, vo.z, vo.radius * 0.95);
@@ -6614,9 +6871,12 @@ export class IndrapurGameEngine {
     const maxDist = this.graphics === 'low' ? 210 : this.graphics === 'medium' ? 320 : 460;
     const chunks = getActiveStreamChunks(this.playerX, this.playerZ, WORLD_CHUNK_SIZE, maxDist);
     this.activeChunkSet = new Set(chunks);
-    const hideEarth = Boolean(this.insidePropertyId) || this.spacePhase !== 'grounded';
+    // Keep exterior city, mountains, ocean & mega-districts 100% VISIBLE while inside world-anchored houses & buildings!
+    const hideEarth =
+      this.spacePhase !== 'grounded' || (Boolean(this.insidePropertyId) && !this.interiorSystem.isWorldAnchored);
     for (const item of this.worldStreamGroups) {
-      item.group.visible = !hideEarth && this.activeChunkSet.has(item.chunkKey);
+      const isHiddenShell = this.hiddenExteriorObjects.includes(item.group);
+      item.group.visible = !hideEarth && !isHiddenShell && this.activeChunkSet.has(item.chunkKey);
     }
 
     // Update Vindhya Mountain wildlife & flags
@@ -6639,6 +6899,19 @@ export class IndrapurGameEngine {
     this.activeIslandCount = oceanState.activeIslands;
     this.activeIslandColliders = oceanState.activeColliders;
     this.activeIslandBuildings = oceanState.activeBuildings;
+
+    // v7: Stream 10x Mainland Mega-District architectural chunks & Secret Facilities dynamically around the player
+    const megaViewRadius = this.graphics === 'low' ? 280 : this.graphics === 'medium' ? 380 : 480;
+    const megaState = this.megaStreamer.update(
+      this.playerX,
+      this.playerZ,
+      this.elapsedSec,
+      hideEarth,
+      megaViewRadius
+    );
+    this.activeMegaColliders = megaState.colliders;
+    this.activeMegaTrees = megaState.trees;
+    this.activeMegaChunkCount = megaState.streamedCount;
 
     if (!hideEarth) {
       this.populateIslandLifeIfNeeded();
@@ -6743,13 +7016,15 @@ export class IndrapurGameEngine {
       let cy = Math.max(minCamY, targetY);
 
       if (this.insidePropertyId) {
+        const ox = this.interiorSystem.originX;
+        const oz = this.interiorSystem.originZ;
         if (isIndoorsClosed) {
-          cx = THREE.MathUtils.clamp(cx, INTERIOR_ORIGIN_X - 9.0, INTERIOR_ORIGIN_X + 9.0);
-          cz = THREE.MathUtils.clamp(cz, INTERIOR_ORIGIN_Z - 8.2, INTERIOR_ORIGIN_Z + 8.2);
+          cx = THREE.MathUtils.clamp(cx, ox - 9.0, ox + 9.0);
+          cz = THREE.MathUtils.clamp(cz, oz - 8.2, oz + 8.2);
           cy = Math.min(cy, this.playerY + 3.45);
         } else {
-          cx = THREE.MathUtils.clamp(cx, INTERIOR_ORIGIN_X - 15.0, INTERIOR_ORIGIN_X + 15.0);
-          cz = THREE.MathUtils.clamp(cz, INTERIOR_ORIGIN_Z - 14.0, INTERIOR_ORIGIN_Z + 22.0);
+          cx = THREE.MathUtils.clamp(cx, ox - 15.0, ox + 15.0);
+          cz = THREE.MathUtils.clamp(cz, oz - 14.0, oz + 22.0);
         }
       } else if (this.spacePhase === 'grounded') {
         const camCol = resolveCameraCollision(
@@ -6864,8 +7139,8 @@ export class IndrapurGameEngine {
     const activePedCount = this.npcs.filter((n) => n.char.group.visible).length;
     const totalDest = Math.max(1, this.destructibles.length);
 
-    const localX = this.playerX - INTERIOR_ORIGIN_X;
-    const localZ = this.playerZ - INTERIOR_ORIGIN_Z;
+    const localX = this.playerX - this.interiorSystem.originX;
+    const localZ = this.playerZ - this.interiorSystem.originZ;
     const nearElevator = Boolean(this.insidePropertyId) && this.interiorSystem.isNearElevator(localX, localZ);
     const nearInteriorDoor =
       Boolean(this.insidePropertyId) && this.interiorSystem.isNearFrontDoor(localX, localZ, this.currentFloor);
@@ -6890,6 +7165,36 @@ export class IndrapurGameEngine {
       this.currentVehicle && (this.currentVehicle.type === 'yacht' || this.currentVehicle.type === 'cruise_ship')
     );
 
+    const nearSecretHud =
+      this.spacePhase === 'grounded' && !this.insidePropertyId
+        ? getNearbySecretLocation(this.playerX, this.playerZ, 44)
+        : null;
+    const cityGov = getCityGovernmentAt(this.playerX, this.playerZ);
+    const megaDist = getMegaDistrictAt(this.playerX, this.playerZ);
+    const isOwnedHomeInside = Boolean(
+      this.insidePropertyId && PROPERTY_CATALOG.some((p) => p.id === this.insidePropertyId)
+    );
+    const currentHomeRoom = isOwnedHomeInside
+      ? getHomeRoomAtLocalPos(localX, localZ, this.currentFloor)
+      : null;
+
+    const nearSecObj = nearSecretHud?.secret || null;
+    if (
+      this.spacePhase === 'grounded' &&
+      !this.insidePropertyId &&
+      (megaDist?.id !== this.lastReportedDistrictId || nearSecObj?.id !== this.lastReportedSecretId)
+    ) {
+      this.lastReportedDistrictId = megaDist?.id || null;
+      this.lastReportedSecretId = nearSecObj?.id || null;
+      this.callbacks.onDiscoveryUpdate?.(megaDist?.id || null, nearSecObj?.id || null);
+    }
+
+    for (const sec of SECRET_LOCATIONS) {
+      if (Math.hypot(sec.x - this.playerX, sec.z - this.playerZ) < 220) {
+        blips.push({ x: sec.x, z: sec.z, kind: 'secret', label: sec.name });
+      }
+    }
+
     const districtLabel =
       this.spacePhase === 'moon_walk'
         ? '3D Moon Surface (Low-G)'
@@ -6902,7 +7207,7 @@ export class IndrapurGameEngine {
           : this.spacePhase === 'launching' || this.spacePhase === 'countdown'
             ? 'ISRA Vikram Launchpad'
             : this.insideBuildingName
-              ? `${this.insideBuildingName} · ${this.onRooftop ? 'Roof' : `F${this.currentFloor}`}`
+              ? `${this.insideBuildingName} · ${currentHomeRoom || (this.onRooftop ? 'Roof' : `F${this.currentFloor}`)}`
               : getDistrictAt(this.playerX, this.playerZ);
 
     this.callbacks.onHudUpdate({
@@ -6972,7 +7277,7 @@ export class IndrapurGameEngine {
       spaceAltitudeKm: this.spaceAltitudeKm,
       nearSpacecraft,
       inRestrictedZone: this.spacePhase === 'grounded' && !this.insidePropertyId && isInsideRestrictedZone(this.playerX, this.playerZ),
-      activeChunks: this.activeChunkSet.size,
+      activeChunks: this.activeChunkSet.size + this.activeMegaChunkCount,
       ambulanceActive,
       isClimbing: this.isClimbing,
       terrainSlopeDeg: this.terrainSlopeDeg,
@@ -6991,7 +7296,89 @@ export class IndrapurGameEngine {
         ? Math.round(Math.hypot(this.playerX - this.activeMission.targetX, this.playerZ - this.activeMission.targetZ))
         : undefined,
       playerAnimState: this.playerAnimState,
+      currentCityName: cityGov.name,
+      activePoliceForce: cityGov.policeForceName,
+      nearbySecretId: nearSecObj?.id || null,
+      nearbySecretName: nearSecObj?.name || null,
+      currentHomeRoom,
     });
+  }
+
+  /**
+   * Runs the live Automated Bug Detection & Engine QA Diagnostic Suite (Tests A–L).
+   */
+  public runLiveQaDiagnostics(): QaDiagnosticReport {
+    const info = this.renderer.info;
+    const floorCols = this.interiorSystem.getWallCollidersForFloor(this.currentFloor);
+    const radialDist = Math.hypot(this.playerX, this.playerZ);
+    const oceanLocalWaveVisibleInland =
+      radialDist < MAINLAND_COAST_START - 200 && this.oceanSystem.localWaveMesh.visible;
+    const exteriorVisibleWhileIndoors =
+      !this.insidePropertyId ||
+      !this.interiorSystem.isWorldAnchored ||
+      this.worldStreamGroups.some((g) => g.group.visible);
+
+    return runAutomatedGameQa({
+      drawCalls: info.render.calls,
+      triangles: info.render.triangles,
+      geometries: info.memory.geometries,
+      textures: info.memory.textures,
+      activeChunks: this.activeChunkSet.size + this.activeMegaChunkCount,
+      activeIslands: this.activeIslandCount,
+      activeColliders: this.colliders.length + this.activeMegaColliders.length + this.activeIslandColliders.length,
+      activeRocks: this.rockColliders.length,
+      activeTrees: this.treeColliders.length + this.activeMegaTrees.length,
+      activeNpcs: this.npcs.filter((n) => n.char.group.visible).length,
+      activeVehicles: this.vehicles.length,
+      fpsEstimate: this.fpsSmooth,
+      insidePropertyId: this.insidePropertyId,
+      interiorWorldAnchored: this.interiorSystem.isWorldAnchored,
+      exteriorVisibleWhileIndoors,
+      interiorFloorCollidersCount: floorCols.length,
+      oceanLocalWaveVisibleInland,
+      playerX: this.playerX,
+      playerY: this.playerY,
+      playerZ: this.playerZ,
+      rocksRegistered: this.rockColliders,
+    });
+  }
+
+  /**
+   * Safe live auto-repair pass: snaps any drifted entities cleanly back to valid terrain,
+   * clears any stuck inputs, and verifies world streaming chunks.
+   */
+  public runSafeAutoRepair(): { fixedCount: number; message: string } {
+    let fixed = 0;
+    this.keysHeld.clear();
+
+    // Ensure player is never below terrain/floor
+    if (!this.insidePropertyId && !this.currentVehicle && !this.inWater && this.spacePhase === 'grounded') {
+      const gy = groundHeightAt(this.playerX, this.playerZ);
+      if (this.playerY < gy - 0.15) {
+        this.playerY = gy;
+        this.playerVy = 0;
+        this.playerGrounded = true;
+        fixed++;
+      }
+    }
+
+    // Re-ground any NPCs that drifted off terrain
+    for (const npc of this.npcs) {
+      const gy = Math.max(0, groundHeightAt(npc.x, npc.z));
+      if (Math.abs((npc.y ?? gy) - gy) > 1.2 && (npc.knockedOutTimer || 0) <= 0) {
+        npc.y = gy;
+        npc.char.group.position.y = gy;
+        fixed++;
+      }
+    }
+
+    // Re-sync world streaming & ocean wave masking
+    this.stepWorldStreaming();
+    this.pushHudSnapshot();
+    return {
+      fixedCount: fixed,
+      message: fixed > 0 ? `Auto-repair resolved ${fixed} live physics/grounding anomalies.` : 'All live systems verified healthy (0 anomalies).',
+    };
   }
 
   public dispose() {
@@ -7009,6 +7396,7 @@ export class IndrapurGameEngine {
     window.removeEventListener('pointerup', this.onPointerUp);
     window.removeEventListener('pointercancel', this.onPointerUp);
 
+    this.interiorSystem.dispose();
     this.textures.dispose();
     this.renderer.dispose();
     if (dom.parentNode === this.container) {

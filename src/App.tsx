@@ -7,11 +7,13 @@ import {
   CharacterAppearance,
   CompanionState,
   CompletedMissionRecord,
+  CutsceneSlide,
   DestructionStats,
   DynamicWorldState,
   GalleryPhoto,
   GameScreenState,
   GraphicsQuality,
+  HomeLayoutPreset,
   HudSnapshot,
   NpcPersonality,
   OrgMemberRole,
@@ -53,6 +55,15 @@ import {
   serializeSaveData,
   stepHealthRegeneration,
 } from './game/worldLogic';
+import {
+  canAccessSecretLocation,
+  CLASSIFIED_DOCUMENTS,
+  computePropertySellValue,
+  computeRealEstateHourlyCashflow,
+  HOME_TV_CHANNELS,
+  SECRET_EXPANSION_MISSIONS,
+  SECRET_LOCATIONS,
+} from './game/megaWorld';
 import { stepDynamicWorldHour } from './game/worldSim';
 import { soundEngine } from './game/audio';
 import { TitleScreen } from './components/TitleScreen';
@@ -65,6 +76,12 @@ import { NarmadaStatsModal } from './components/NarmadaStatsModal';
 import { FullMapModal } from './components/FullMapModal';
 import { SpaceNavModal } from './components/SpaceNavModal';
 import { MissionHubModal } from './components/MissionHubModal';
+import { StoryCutsceneModal } from './components/StoryCutsceneModal';
+import { QaDiagnosticModal } from './components/QaDiagnosticModal';
+import type { QaDiagnosticReport } from './game/types';
+
+const ALL_MISSIONS = [...MISSION_CATALOG, ...SECRET_EXPANSION_MISSIONS];
+const TV_CHANNEL_SCREEN_HEX = ['#0ea5e9', '#14b8a6', '#f59e0b', '#a855f7'];
 
 const DEFAULT_HUD: HudSnapshot = {
   playerX: 0,
@@ -225,6 +242,12 @@ export default function App() {
   const [missionHubOpen, setMissionHubOpen] = useState(false);
   const [weaponWheelOpen, setWeaponWheelOpen] = useState(false);
   const [narmadaStatsModal, setNarmadaStatsModal] = useState<DestructionStats | null>(null);
+  const [activeCutscene, setActiveCutscene] = useState<{
+    title: string;
+    subtitle?: string;
+    slides: CutsceneSlide[];
+  } | null>(null);
+  const [tvChannelIdx, setTvChannelIdx] = useState<number>(-1);
   const lastHitTimeRef = useRef<number>(0);
   const lastSimHourRef = useRef<number>(Math.floor(saveData.hour));
   const [muted, setMuted] = useState(false);
@@ -232,6 +255,8 @@ export default function App() {
   const [photos, setPhotos] = useState<GalleryPhoto[]>([]);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [qaReport, setQaReport] = useState<QaDiagnosticReport | null>(null);
+  const [qaRepairStatus, setQaRepairStatus] = useState<string | null>(null);
 
   const [companions, setCompanions] = useState<CompanionState[]>(() =>
     INITIAL_COMPANIONS.map((base) => {
@@ -408,13 +433,101 @@ export default function App() {
           const prop = PROPERTY_CATALOG.find((p) => p.id === propertyId);
           if (!prop) return;
           if (saveDataRef.current.ownedProperties.includes(propertyId)) {
+            const custom = saveDataRef.current.megaWorld.propertyCustomizations[propertyId];
             engineRef.current?.syncOwnedFurniture(saveDataRef.current.ownedFurniture);
-            engineRef.current?.enterPropertyInterior(propertyId);
+            engineRef.current?.enterPropertyInterior(propertyId, custom?.wallColor, custom?.layout);
             showToast(`Welcome home to ${prop.name}`);
           } else {
-            showToast(`${prop.name} is available in the Homes app for ₹${prop.price.toLocaleString('en-IN')}.`);
+            showToast(`${prop.name} is available in the Real Estate app for ₹${prop.price.toLocaleString('en-IN')}.`);
             setPhoneOpen(true);
             setPhoneApp('properties');
+          }
+        },
+        onSecretInteract: (secretId) => {
+          const sec = SECRET_LOCATIONS.find((s) => s.id === secretId);
+          if (!sec) return;
+          const cur = saveDataRef.current;
+          const mw = cur.megaWorld;
+          const nextDiscovered = mw.discoveredSecrets.includes(secretId)
+            ? mw.discoveredSecrets
+            : [...mw.discoveredSecrets, secretId];
+
+          const access = canAccessSecretLocation(sec, mw.clearanceLevel);
+          if (!access.allowed) {
+            if (nextDiscovered !== mw.discoveredSecrets) {
+              persistProgress({ megaWorld: { ...mw, discoveredSecrets: nextDiscovered } }, true);
+            }
+            showToast(access.reason || `Clearance Card Lv.${sec.requiredClearance} required.`);
+            setPhoneOpen(true);
+            setPhoneApp('intel');
+            return;
+          }
+
+          const newDocs = CLASSIFIED_DOCUMENTS.filter(
+            (d) => d.locationId === secretId && !mw.collectedDocuments.includes(d.id)
+          );
+          const nextDocs = [...mw.collectedDocuments, ...newDocs.map((d) => d.id)];
+          const nextClearance = (
+            sec.awardsClearance && sec.awardsClearance > mw.clearanceLevel
+              ? sec.awardsClearance
+              : mw.clearanceLevel
+          ) as 0 | 1 | 2 | 3 | 4;
+          const docBonus = newDocs.length * 1500;
+
+          if (
+            nextDiscovered !== mw.discoveredSecrets ||
+            newDocs.length > 0 ||
+            nextClearance !== mw.clearanceLevel
+          ) {
+            persistProgress(
+              {
+                cash: cur.cash + docBonus,
+                megaWorld: {
+                  ...mw,
+                  clearanceLevel: nextClearance,
+                  discoveredSecrets: nextDiscovered,
+                  collectedDocuments: nextDocs,
+                },
+              },
+              true
+            );
+            if (newDocs.length > 0) {
+              soundEngine.playSfx('cash', 1.1);
+              showToast(
+                `Decrypted Classified File "${newDocs[0].title}"! +₹${docBonus.toLocaleString('en-IN')}${
+                  nextClearance > mw.clearanceLevel ? ` · Clearance Lv.${nextClearance} Unlocked!` : ''
+                }`
+              );
+            } else if (nextClearance > mw.clearanceLevel) {
+              showToast(`Security Clearance upgraded to Level ${nextClearance}!`);
+            }
+          }
+
+          engineRef.current?.enterSecretInterior(secretId);
+        },
+        onDiscoveryUpdate: (districtId, secretId) => {
+          const cur = saveDataRef.current;
+          const mw = cur.megaWorld;
+          const addDist = districtId && !mw.discoveredDistricts.includes(districtId);
+          const addSec = secretId && !mw.discoveredSecrets.includes(secretId);
+          if (!addDist && !addSec) return;
+          persistProgress(
+            {
+              megaWorld: {
+                ...mw,
+                discoveredDistricts: addDist
+                  ? [...mw.discoveredDistricts, districtId]
+                  : mw.discoveredDistricts,
+                discoveredSecrets: addSec
+                  ? [...mw.discoveredSecrets, secretId]
+                  : mw.discoveredSecrets,
+              },
+            },
+            true
+          );
+          if (addSec) {
+            const sec = SECRET_LOCATIONS.find((s) => s.id === secretId);
+            if (sec) showToast(`Secret Site Discovered: ${sec.name}!`);
           }
         },
         onBuildingEnter: (_buildingId, buildingName) => {
@@ -515,7 +628,7 @@ export default function App() {
         onMissionCheckpointReached: () => {
           const current = activeMissionRef.current;
           if (!current) return;
-          const def = MISSION_CATALOG.find((m) => m.id === current.missionId);
+          const def = ALL_MISSIONS.find((m) => m.id === current.missionId);
           if (!def) return;
           const nextIdx = current.checkpointIdx + 1;
           if (nextIdx < def.checkpoints.length) {
@@ -641,13 +754,42 @@ export default function App() {
               }
             }
 
+            if (def.awardsClearance || def.unlocksDocumentId) {
+              const mw = curSave.megaWorld;
+              const nextLv = (
+                def.awardsClearance && def.awardsClearance > mw.clearanceLevel
+                  ? def.awardsClearance
+                  : mw.clearanceLevel
+              ) as 0 | 1 | 2 | 3 | 4;
+              const nextDocs =
+                def.unlocksDocumentId && !mw.collectedDocuments.includes(def.unlocksDocumentId)
+                  ? [...mw.collectedDocuments, def.unlocksDocumentId]
+                  : mw.collectedDocuments;
+              patch.megaWorld = {
+                ...mw,
+                clearanceLevel: nextLv,
+                collectedDocuments: nextDocs,
+              };
+            }
+
             persistProgress(patch, true);
             pushSms(
               def.giver,
               `Mission "${def.title}" complete! Transferred ₹${totalPay.toLocaleString('en-IN')}${bonus > 0 ? ' (includes ₹400 friend bonus)' : ''}.`
             );
+            if (def.outroCutscene && def.outroCutscene.length > 0) {
+              setActiveCutscene({
+                title: `${def.title} — Complete`,
+                subtitle: def.chapterTitle,
+                slides: def.outroCutscene,
+              });
+            }
             if (!def.unlocksNarmada) {
-              showToast(`Mission Complete (${nextCompletedIds.length}/200)! +₹${totalPay.toLocaleString('en-IN')}`);
+              showToast(
+                `Mission Complete (${nextCompletedIds.length}/${ALL_MISSIONS.length})! +₹${totalPay.toLocaleString('en-IN')}${
+                  def.awardsClearance ? ` · Clearance Lv.${def.awardsClearance}` : ''
+                }`
+              );
             }
           }
         },
@@ -770,7 +912,14 @@ export default function App() {
           if (intHour !== lastSimHourRef.current) {
             lastSimHourRef.current = intHour;
             const simStep = stepDynamicWorldHour(cur.worldSim, cur.politics, day);
-            const nextBank = cur.bankBalance + simStep.hourlyBusinessNet;
+            const realEstateFlow = computeRealEstateHourlyCashflow(
+              cur.ownedProperties,
+              cur.megaWorld.leasedProperties
+            );
+            const nextBank = Math.max(
+              0,
+              cur.bankBalance + simStep.hourlyBusinessNet + realEstateFlow.netHourlyIncome
+            );
             const nextSave: PersistentSaveData = {
               ...cur,
               hour,
@@ -833,6 +982,10 @@ export default function App() {
       }
 
       if (e.code === 'Escape' || e.code === 'KeyP') {
+        if (qaReport) {
+          setQaReport(null);
+          return;
+        }
         if (narmadaStatsModal) {
           setNarmadaStatsModal(null);
           return;
@@ -866,6 +1019,13 @@ export default function App() {
         } else if (screenStateRef.current === 'paused') {
           setScreenState('playing');
         }
+        return;
+      }
+
+      if (e.code === 'F9' && (screenStateRef.current === 'playing' || screenStateRef.current === 'paused')) {
+        e.preventDefault();
+        setQaRepairStatus(null);
+        setQaReport((prev) => (prev ? null : engineRef.current?.runLiveQaDiagnostics() || null));
         return;
       }
 
@@ -913,7 +1073,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phoneOpen, activeDialogue, weaponWheelOpen, narmadaStatsModal, fullMapOpen, spaceNavOpen, missionHubOpen]);
+  }, [phoneOpen, activeDialogue, weaponWheelOpen, narmadaStatsModal, fullMapOpen, spaceNavOpen, missionHubOpen, qaReport]);
 
   const handleUnlockSpacecraft = useCallback(() => {
     const cur = saveDataRef.current;
@@ -1000,7 +1160,7 @@ export default function App() {
   };
 
   const handleStartMission = (missionId: string) => {
-    const def = MISSION_CATALOG.find((m) => m.id === missionId);
+    const def = ALL_MISSIONS.find((m) => m.id === missionId);
     if (!def || def.checkpoints.length === 0) return;
 
     // Cancel active job so waypoints don't conflict
@@ -1066,6 +1226,13 @@ export default function App() {
     setPhoneOpen(false);
     setMissionHubOpen(false);
     setWeaponWheelOpen(false);
+    if (def.introCutscene && def.introCutscene.length > 0) {
+      setActiveCutscene({
+        title: def.title,
+        subtitle: def.chapterTitle,
+        slides: def.introCutscene,
+      });
+    }
     soundEngine.playSfx('interact');
     showToast(`Mission Started: ${def.title}! Follow the golden GPS beacon.`);
   };
@@ -1192,6 +1359,7 @@ export default function App() {
   const handleBuyProperty = (propId: string) => {
     const prop = PROPERTY_CATALOG.find((p) => p.id === propId);
     if (!prop) return;
+    if (saveData.ownedProperties.includes(propId)) return;
     if (saveData.cash < prop.price) {
       showToast(`Need ₹${prop.price.toLocaleString('en-IN')} cash.`);
       return;
@@ -1201,7 +1369,99 @@ export default function App() {
       cash: saveData.cash - prop.price,
       ownedProperties: [...saveData.ownedProperties, propId],
     });
-    showToast(`Acquired ${prop.name}! You can enter it anytime.`);
+    showToast(`Acquired ${prop.name}! You can enter, customize, or lease it anytime.`);
+  };
+
+  const handleSellProperty = (propId: string) => {
+    const prop = PROPERTY_CATALOG.find((p) => p.id === propId);
+    if (!prop || !saveData.ownedProperties.includes(propId)) return;
+    const sellValue = computePropertySellValue(prop);
+    if (hud.insidePropertyId === propId) {
+      engineRef.current?.exitPropertyInterior();
+    }
+    soundEngine.playSfx('cash');
+    persistProgress({
+      cash: saveData.cash + sellValue,
+      ownedProperties: saveData.ownedProperties.filter((id) => id !== propId),
+      megaWorld: {
+        ...saveData.megaWorld,
+        leasedProperties: saveData.megaWorld.leasedProperties.filter((id) => id !== propId),
+      },
+    });
+    showToast(`Sold ${prop.name} for ₹${sellValue.toLocaleString('en-IN')} (80% market value).`);
+  };
+
+  const handleToggleLeaseProperty = (propId: string) => {
+    const prop = PROPERTY_CATALOG.find((p) => p.id === propId);
+    if (!prop || !saveData.ownedProperties.includes(propId)) return;
+    const isLeased = saveData.megaWorld.leasedProperties.includes(propId);
+    const nextLeased = isLeased
+      ? saveData.megaWorld.leasedProperties.filter((id) => id !== propId)
+      : [...saveData.megaWorld.leasedProperties, propId];
+    persistProgress(
+      {
+        megaWorld: {
+          ...saveData.megaWorld,
+          leasedProperties: nextLeased,
+        },
+      },
+      true
+    );
+    showToast(
+      isLeased
+        ? `Ended tenant lease on ${prop.name}.`
+        : `Leased out ${prop.name} for +₹${prop.monthlyRentIncome.toLocaleString('en-IN')}/hr!`
+    );
+  };
+
+  const handleCustomizeProperty = (
+    propId: string,
+    patch: { wallColor?: string; layout?: HomeLayoutPreset }
+  ) => {
+    const existing = saveData.megaWorld.propertyCustomizations[propId] || {
+      wallColor: '#f4e8d6',
+      layout: 'classic' as HomeLayoutPreset,
+      leasedOut: false,
+      storedItems: [],
+    };
+    const nextCustom = { ...existing, ...patch };
+    persistProgress(
+      {
+        megaWorld: {
+          ...saveData.megaWorld,
+          propertyCustomizations: {
+            ...saveData.megaWorld.propertyCustomizations,
+            [propId]: nextCustom,
+          },
+        },
+      },
+      true
+    );
+    engineRef.current?.applyHomeCustomization(nextCustom.wallColor, nextCustom.layout);
+    showToast(`Updated home interior (${nextCustom.layout} style)!`);
+  };
+
+  const handleUpgradeClearance = () => {
+    const curLv = saveData.megaWorld.clearanceLevel;
+    if (curLv >= 4) {
+      showToast('Maximum Clearance Card Level 4 already active!');
+      return;
+    }
+    const cost = (curLv + 1) * 4500;
+    if (saveData.cash < cost) {
+      showToast(`Need ₹${cost.toLocaleString('en-IN')} to acquire Clearance Card Lv.${curLv + 1}.`);
+      return;
+    }
+    const nextLv = (curLv + 1) as 0 | 1 | 2 | 3 | 4;
+    soundEngine.playSfx('cash', 1.15);
+    persistProgress({
+      cash: saveData.cash - cost,
+      megaWorld: {
+        ...saveData.megaWorld,
+        clearanceLevel: nextLv,
+      },
+    });
+    showToast(`Clearance Card upgraded to Level ${nextLv}! Secret facilities unlocked.`);
   };
 
   const handleBuyFurniture = (furnId: string) => {
@@ -1515,22 +1775,74 @@ export default function App() {
     });
   };
 
-  const handleInteriorAction = (action: 'sleep' | 'eat' | 'decorate' | 'wardrobe' | 'exit') => {
+  const handleInteriorAction = (
+    action:
+      | 'sleep'
+      | 'sleep_morning'
+      | 'eat'
+      | 'tv'
+      | 'computer'
+      | 'save'
+      | 'decorate'
+      | 'wardrobe'
+      | 'intel'
+      | 'exit'
+  ) => {
     if (action === 'sleep') {
       const nextHour = (hud.hour + 8) % 24;
       const nextDay = hud.day + (hud.hour + 8 >= 24 ? 1 : 0);
       engineRef.current?.setClock(nextHour, nextDay);
       persistProgress({ hour: nextHour, day: nextDay, energy: 100, health: 100 });
-      showToast(`Slept 8 hours. Good morning, Day ${nextDay}! Progress saved.`);
+      showToast(`Slept 8 hours. Rested & saved on Day ${nextDay}!`);
+    } else if (action === 'sleep_morning') {
+      const nextDay = hud.day + (hud.hour >= 7 ? 1 : 0);
+      engineRef.current?.setClock(7.0, nextDay);
+      persistProgress({ hour: 7.0, day: nextDay, energy: 100, health: 100 });
+      showToast(`Good morning, Day ${nextDay} (07:00)! Health & Energy 100%.`);
     } else if (action === 'eat') {
-      persistProgress({ energy: 100, health: Math.min(100, saveData.health + 20) }, true);
-      showToast('Enjoyed a fresh homemade meal! Energy 100%.');
+      persistProgress({ energy: 100, health: Math.min(100, saveData.health + 25) }, true);
+      showToast('Cooked & enjoyed a hot homemade meal in the Kitchen! Energy 100%.');
+    } else if (action === 'tv') {
+      const nextIdx = (tvChannelIdx + 1) % HOME_TV_CHANNELS.length;
+      setTvChannelIdx(nextIdx);
+      const ch = HOME_TV_CHANNELS[nextIdx];
+      engineRef.current?.setInteriorTvColor(TV_CHANNEL_SCREEN_HEX[nextIdx] || '#0ea5e9');
+      showToast(`TV Ch.${ch.channel} [${ch.name}]: ${ch.headline}`);
+    } else if (action === 'computer') {
+      setPhoneOpen(true);
+      setPhoneApp('intel');
+      showToast('Home Terminal online — Intel, Real Estate & Banking ready.');
+    } else if (action === 'save') {
+      persistProgress({ hour: hud.hour, day: hud.day, weather: hud.weather });
     } else if (action === 'decorate') {
       setPhoneOpen(true);
       setPhoneApp('properties');
     } else if (action === 'wardrobe') {
       setPhoneOpen(true);
       setPhoneApp('wardrobe');
+    } else if (action === 'intel') {
+      const curSecId = hud.insidePropertyId;
+      if (curSecId) {
+        const mw = saveDataRef.current.megaWorld;
+        const missingDocs = CLASSIFIED_DOCUMENTS.filter(
+          (d) => d.locationId === curSecId && !mw.collectedDocuments.includes(d.id)
+        );
+        if (missingDocs.length > 0) {
+          persistProgress(
+            {
+              cash: saveDataRef.current.cash + missingDocs.length * 1500,
+              megaWorld: {
+                ...mw,
+                collectedDocuments: [...mw.collectedDocuments, ...missingDocs.map((d) => d.id)],
+              },
+            },
+            true
+          );
+          showToast(`Decrypted "${missingDocs[0].title}"! +₹${(missingDocs.length * 1500).toLocaleString('en-IN')}`);
+        }
+      }
+      setPhoneOpen(true);
+      setPhoneApp('intel');
     } else if (action === 'exit') {
       engineRef.current?.exitPropertyInterior();
     }
@@ -2331,6 +2643,7 @@ export default function App() {
             onDodge={() => engineRef.current?.triggerDodge()}
             onReload={() => engineRef.current?.triggerReload()}
             onInteriorAction={handleInteriorAction}
+            activeTvChannelLabel={tvChannelIdx >= 0 ? HOME_TV_CHANNELS[tvChannelIdx]?.name : null}
             onUseElevator={(fl) => engineRef.current?.useInteriorElevator(fl)}
             onToggleInteriorDoor={() => engineRef.current?.toggleInteriorDoor()}
             onLaunchRocket={() => engineRef.current?.startRocketLaunch()}
@@ -2342,10 +2655,12 @@ export default function App() {
         </div>
       )}
 
-      {/* Full-Screen 5x Indrapur Pradesh State Map */}
+      {/* Full-Screen 10x Indrapur Pradesh & 5x Ocean Regions Mega-Atlas */}
       {screenState === 'playing' && fullMapOpen && (
         <FullMapModal
           hud={hud}
+          ownedProperties={saveData.ownedProperties}
+          megaProgress={saveData.megaWorld}
           onSetWaypoint={(x, z, label, fastTravel) => {
             if (fastTravel) {
               engineRef.current?.teleportPlayer(x, z);
@@ -2380,16 +2695,27 @@ export default function App() {
         />
       )}
 
-      {/* 200-Mission Command Center [J] */}
+      {/* 210-Mission Command Center (200 Core + 10 Alien/Moon/Secret) [J] */}
       {screenState === 'playing' && missionHubOpen && (
         <MissionHubModal
           activeMission={activeMission}
           activeMissionDistMeters={hud.activeMissionDistMeters}
           completedMissionIds={saveData.completedMissionIds}
           missionHistory={saveData.missionHistory}
+          clearanceLevel={saveData.megaWorld.clearanceLevel}
           onStartMission={handleStartMission}
           onCancelMission={handleCancelMission}
           onClose={() => setMissionHubOpen(false)}
+        />
+      )}
+
+      {/* Cinematic Story Cutscene Viewer */}
+      {screenState === 'playing' && activeCutscene && (
+        <StoryCutsceneModal
+          title={activeCutscene.title}
+          subtitle={activeCutscene.subtitle}
+          slides={activeCutscene.slides}
+          onFinish={() => setActiveCutscene(null)}
         />
       )}
 
@@ -2480,6 +2806,7 @@ export default function App() {
           politics={saveData.politics}
           destruction={saveData.destruction}
           worldSim={saveData.worldSim}
+          megaWorld={saveData.megaWorld}
           onSetWaypoint={(x, z, label, fastTravel) => {
             if (fastTravel) {
               engineRef.current?.teleportPlayer(x, z);
@@ -2515,12 +2842,17 @@ export default function App() {
             );
           }}
           onBuyProperty={handleBuyProperty}
+          onSellProperty={handleSellProperty}
+          onToggleLeaseProperty={handleToggleLeaseProperty}
+          onCustomizeProperty={handleCustomizeProperty}
           onEnterProperty={(propId) => {
+            const custom = saveData.megaWorld.propertyCustomizations[propId];
             engineRef.current?.syncOwnedFurniture(saveData.ownedFurniture);
-            engineRef.current?.enterPropertyInterior(propId);
+            engineRef.current?.enterPropertyInterior(propId, custom?.wallColor, custom?.layout);
             setPhoneOpen(false);
           }}
           onBuyFurniture={handleBuyFurniture}
+          onUpgradeClearance={handleUpgradeClearance}
           onUpdateAppearance={handleUpdateAppearance}
           onBuyOrEquipOutfit={handleBuyOrEquipOutfit}
           onSaveOutfitPreset={(name) => {
@@ -2627,13 +2959,39 @@ export default function App() {
             handlePoliticalPolicy('fund_rebuild');
             setScreenState('playing');
           }}
+          onOpenQaDiagnostics={() => {
+            setQaRepairStatus(null);
+            setQaReport(engineRef.current?.runLiveQaDiagnostics() || null);
+          }}
           onQuitToTitle={() => {
             persistProgress({ hour: hud.hour, day: hud.day, weather: hud.weather }, true);
             setPhoneOpen(false);
             setWeaponWheelOpen(false);
             setActiveDialogue(null);
+            setQaReport(null);
             setScreenState('title');
           }}
+        />
+      )}
+
+      {/* Automated Engine QA & Bug Diagnostic Panel (F9 or Pause Menu) */}
+      {qaReport && (
+        <QaDiagnosticModal
+          report={qaReport}
+          repairStatus={qaRepairStatus}
+          onRerun={() => {
+            setQaRepairStatus(null);
+            setQaReport(engineRef.current?.runLiveQaDiagnostics() || null);
+          }}
+          onAutoRepair={() => {
+            const res = engineRef.current?.runSafeAutoRepair();
+            if (res) {
+              setQaRepairStatus(res.message);
+              showToast(res.message);
+            }
+            setQaReport(engineRef.current?.runLiveQaDiagnostics() || null);
+          }}
+          onClose={() => setQaReport(null)}
         />
       )}
 

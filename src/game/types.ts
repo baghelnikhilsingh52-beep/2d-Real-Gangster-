@@ -47,6 +47,8 @@ export type SmartphoneAppId =
   | 'space'
   | 'jobs'
   | 'missions'
+  | 'intel'
+  | 'cities'
   | 'weapons'
   | 'medical'
   | 'territory'
@@ -72,8 +74,143 @@ export type InteriorBuildingType =
   | 'police'
   | 'government'
   | 'mall'
+  | 'restaurant'
+  | 'school'
   | 'space_station'
-  | 'ship_interior';
+  | 'ship_interior'
+  | 'secret_lab'
+  | 'alien_chamber'
+  | 'moon_archive';
+
+export type ArchitecturalStyle = 'wooden' | 'glass' | 'stone' | 'modern';
+
+export type PropertyCategory =
+  | 'village_house'
+  | 'wooden_cottage'
+  | 'traditional_house'
+  | 'modern_apartment'
+  | 'luxury_villa'
+  | 'glass_penthouse'
+  | 'mountain_cabin'
+  | 'beach_house'
+  | 'commercial_property'
+  | 'large_mansion';
+
+export type HomeLayoutPreset = 'classic' | 'minimalist' | 'royal' | 'cyber';
+
+export interface PropertyCustomization {
+  wallColor: string;
+  layout: HomeLayoutPreset;
+  leasedOut: boolean;
+  storedItems: string[];
+}
+
+export type SecretLocationKind =
+  | 'underground_gov_complex'
+  | 'military_research'
+  | 'classified_tech_lab'
+  | 'underground_tunnel'
+  | 'restricted_mountain'
+  | 'hidden_island_station'
+  | 'underground_command'
+  | 'abandoned_gov_lab'
+  | 'restricted_space_lab'
+  | 'alien_underground_lab'
+  | 'crashed_spacecraft'
+  | 'alien_bio_facility'
+  | 'alien_tech_museum'
+  | 'alien_mountain_center'
+  | 'alien_gov_investigation'
+  | 'fictional_moon_complex';
+
+export interface SecretLocationDef {
+  id: string;
+  name: string;
+  kind: SecretLocationKind;
+  category: 'government' | 'alien' | 'moon_fiction';
+  x: number;
+  z: number;
+  radius: number;
+  requiredClearance: 0 | 1 | 2 | 3 | 4;
+  awardsClearance?: 1 | 2 | 3 | 4;
+  interiorType: 'secret_lab' | 'alien_chamber' | 'moon_archive';
+  documentId?: string;
+  securityLevel: 'Low' | 'Medium' | 'High' | 'Maximum';
+  hasSurveillance: boolean;
+  hasSecretElevator: boolean;
+  description: string;
+  fictionalNotice?: string;
+}
+
+export interface ClassifiedDocumentDef {
+  id: string;
+  code: string;
+  title: string;
+  category: 'government' | 'alien' | 'moon_fiction';
+  locationId: string;
+  summary: string;
+  body: string;
+}
+
+export interface CityGovernmentDef {
+  id: string;
+  name: string;
+  regionLabel: string;
+  x: number;
+  z: number;
+  radius: number;
+  architectureStyle: ArchitecturalStyle;
+  inspirationTag: string;
+  mayorName: string;
+  policeCommissioner: string;
+  policeForceName: string;
+  economyTier: 'Emerging' | 'Industrial' | 'Resort' | 'Metropolitan' | 'Global Hub';
+  propertyMarketMultiplier: number;
+  hasAirport: boolean;
+  hasRailway: boolean;
+  hasHarbour: boolean;
+  hospitalName: string;
+  fireStationName: string;
+  color: string;
+  description: string;
+}
+
+export interface MegaDistrictDef {
+  id: string;
+  name: string;
+  cityId: string;
+  x: number;
+  z: number;
+  radius: number;
+  architectureStyle: ArchitecturalStyle;
+  inspirationTag: string;
+  density: 'low' | 'medium' | 'high';
+  maxFloors: number;
+  accentColor: string;
+  wallPalette: string[];
+  description: string;
+}
+
+export interface CutsceneSlide {
+  speaker: string;
+  role: string;
+  text: string;
+  locationLabel: string;
+  accentColor: string;
+  fictionalTag?: string;
+}
+
+export interface MegaWorldProgressState {
+  clearanceLevel: 0 | 1 | 2 | 3 | 4;
+  discoveredSecrets: string[];
+  discoveredDistricts: string[];
+  collectedDocuments: string[];
+  leasedProperties: string[];
+  propertyCustomizations: Record<string, PropertyCustomization>;
+  cityReputations: Record<string, number>;
+  homeStorage: string[];
+  activeTvChannel: number;
+}
 
 export type OceanRegionId =
   | 'mainland'
@@ -94,7 +231,9 @@ export interface IslandDef {
   maxElevation: number;
   hasMountainPeak?: boolean;
   peakHeight?: number;
-  theme: 'coastal_city' | 'fishing_village' | 'resort' | 'shipyard' | 'mountain_forest' | 'metropolis';
+  theme: 'coastal_city' | 'fishing_village' | 'resort' | 'shipyard' | 'mountain_forest' | 'metropolis' | 'secret_research';
+  architectureStyle?: ArchitecturalStyle;
+  inspirationTag?: string;
   hasAirport?: boolean;
   hasBridge?: boolean;
   hasHospital?: boolean;
@@ -147,6 +286,29 @@ export interface SpaceMissionDef {
 export interface TreeCollider {
   id: string;
   x: number;
+  z: number;
+  radius: number;
+  height: number;
+  chunkKey: string;
+}
+
+export enum CollisionLayer {
+  PLAYER = 1 << 0,
+  VEHICLE = 1 << 1,
+  NPC = 1 << 2,
+  BUILDING = 1 << 3,
+  TREE = 1 << 4,
+  ROCK = 1 << 5,
+  FURNITURE = 1 << 6,
+  INTERIOR_WALL = 1 << 7,
+  TERRAIN = 1 << 8,
+  WATER = 1 << 9,
+}
+
+export interface RockCollider {
+  id: string;
+  x: number;
+  y: number;
   z: number;
   radius: number;
   height: number;
@@ -313,8 +475,14 @@ export interface PropertyCatalogItem {
   id: string;
   name: string;
   district: string;
+  cityId?: string;
+  category: PropertyCategory;
+  architectureStyle: ArchitecturalStyle;
   mode: 'rent' | 'buy';
   price: number;
+  monthlyRentIncome: number;
+  upkeepPerHour: number;
+  rooms: string[];
   x: number;
   z: number;
   description: string;
@@ -375,7 +543,10 @@ export type MissionCategory =
   | 'ocean_island'
   | 'rescue_emergency'
   | 'social_development'
-  | 'space_exploration';
+  | 'space_exploration'
+  | 'alien_mystery'
+  | 'moon_conspiracy_fiction'
+  | 'secret_ops';
 
 export type MissionDifficulty = 'Easy' | 'Medium' | 'Hard' | 'Expert' | 'Master';
 
@@ -412,7 +583,10 @@ export type MissionKind =
   | 'ocean_voyage'
   | 'emergency_rescue'
   | 'social_project'
-  | 'space_mission';
+  | 'space_mission'
+  | 'alien_investigation'
+  | 'moon_fiction_mystery'
+  | 'secret_infiltration';
 
 export interface MissionCheckpoint {
   x: number;
@@ -439,6 +613,11 @@ export interface MissionDefinition {
   wantedStars?: number;
   unlockAfterId?: string;
   minCompletedTotal?: number;
+  requiredClearance?: 0 | 1 | 2 | 3 | 4;
+  awardsClearance?: 1 | 2 | 3 | 4;
+  unlocksDocumentId?: string;
+  introCutscene?: CutsceneSlide[];
+  outroCutscene?: CutsceneSlide[];
   checkpoints: MissionCheckpoint[];
   spawnVehicleType?: PlayableVehicleType;
   companionId?: string;
@@ -585,7 +764,8 @@ export interface LandmarkDef {
     | 'military'
     | 'hotel'
     | 'office'
-    | 'town';
+    | 'town'
+    | 'secret';
   x: number;
   z: number;
   width: number;
@@ -716,6 +896,8 @@ export interface PersistentSaveData {
   stamina: number;
   // v6 Dynamic Living World, Seasons, Business Empire & Mayoral Management
   worldSim: DynamicWorldState;
+  // v7 Mega-World Expansion: Real Estate, Secrets, Clearance Cards, City Governments & Discovery
+  megaWorld: MegaWorldProgressState;
 }
 
 export interface NearbyInteraction {
@@ -730,7 +912,8 @@ export interface NearbyInteraction {
     | 'elevator'
     | 'interior_door'
     | 'dock'
-    | 'ship_interior';
+    | 'ship_interior'
+    | 'secret_facility';
   id: string;
   label: string;
   sublabel?: string;
@@ -753,7 +936,8 @@ export interface MinimapBlip {
     | 'waypoint'
     | 'companion'
     | 'aircraft'
-    | 'hostile';
+    | 'hostile'
+    | 'secret';
   label?: string;
 }
 
@@ -839,4 +1023,60 @@ export interface HudSnapshot {
   citizenMood?: string;
   activeMissionDistMeters?: number;
   playerAnimState?: string;
+  // v7 Mega-World Telemetry: Jurisdiction, Clearance, Nearby Secret Facility & Room Label
+  currentCityName?: string;
+  activePoliceForce?: string;
+  nearbySecretId?: string | null;
+  nearbySecretName?: string | null;
+  currentHomeRoom?: string | null;
+}
+
+export type QaCategory =
+  | 'collision'
+  | 'rendering'
+  | 'terrain'
+  | 'physics'
+  | 'interiors'
+  | 'water'
+  | 'npc_ai'
+  | 'performance'
+  | 'compatibility';
+
+export type QaSeverity = 'critical' | 'warning' | 'info';
+
+export interface QaCheckResult {
+  id: string;
+  code: string;
+  title: string;
+  category: QaCategory;
+  severity: QaSeverity;
+  passed: boolean;
+  summary: string;
+  rootCause?: string;
+  recommendedFix?: string;
+  metrics?: string;
+}
+
+export interface QaDiagnosticReport {
+  timestamp: string;
+  totalChecks: number;
+  passedCount: number;
+  failedCount: number;
+  criticalBugCount: number;
+  countsByCategory: Record<QaCategory, { passed: number; failed: number }>;
+  rendererInfo: {
+    drawCalls: number;
+    triangles: number;
+    geometries: number;
+    textures: number;
+    activeChunks: number;
+    activeIslands: number;
+    activeColliders: number;
+    activeRocks: number;
+    activeTrees: number;
+    activeNpcs: number;
+    activeVehicles: number;
+    fpsEstimate: number;
+  };
+  checks: QaCheckResult[];
 }
